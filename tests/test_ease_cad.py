@@ -156,3 +156,65 @@ def test_concave_quad_triangulated_correctly():
     doc = m.to_dxf()
     ent = list(doc.modelspace())[0]
     assert abs(_polyface_area_ft2(ent) - 30.0) < 0.05
+
+
+def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch):
+    """ODA_CONVERTER_URL bypasses local ODA and sends bearer token + query params."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from ease_cad import _convert_via_remote_oda, convert_dxf_to_dwg, convert_dwg_to_temp_dxf
+
+    seen = {}
+
+    class MockHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            seen["path"] = self.path
+            seen["auth"] = self.headers.get("Authorization")
+            seen["body"] = self.rfile.read(length)
+            if seen["auth"] != "Bearer secret-tok":
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b"unauthorized")
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"CONVERTED_BYTES")
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), MockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        src = tmp_path / "sample.dxf"
+        src.write_bytes(b"RAW_DXF")
+        # Unset -> returns None (zero network call)
+        monkeypatch.delenv("ODA_CONVERTER_URL", raising=False)
+        assert _convert_via_remote_oda(src, "dwg") is None
+
+        # Valid token -> succeeds for both dxf->dwg and dwg->dxf
+        monkeypatch.setenv("ODA_CONVERTER_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("ODA_CONVERTER_TOKEN", "secret-tok")
+        dwg_out = convert_dxf_to_dwg(src, tmp_path / "sample.dwg")
+        assert dwg_out.read_bytes() == b"CONVERTED_BYTES"
+        assert "from=dxf" in seen["path"] and "to=dwg" in seen["path"]
+        assert seen["body"] == b"RAW_DXF"
+
+        tmp_dxf, tmp_ctx = convert_dwg_to_temp_dxf(dwg_out)
+        try:
+            assert tmp_dxf.read_bytes() == b"CONVERTED_BYTES"
+            assert "from=dwg" in seen["path"] and "to=dxf" in seen["path"]
+        finally:
+            tmp_ctx.cleanup()
+
+        # Wrong token -> raises RuntimeError
+        import pytest
+        monkeypatch.setenv("ODA_CONVERTER_TOKEN", "wrong")
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            convert_dxf_to_dwg(src, tmp_path / "fail.dwg")
+    finally:
+        server.shutdown()
+        server.server_close()

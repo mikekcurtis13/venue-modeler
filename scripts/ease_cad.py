@@ -22,6 +22,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -665,22 +668,83 @@ def _oda_env() -> Dict[str, str]:
     return env
 
 
+def _convert_via_remote_oda(
+    src_path: Path,
+    target_ext: str,
+    acad_version: str = "ACAD2018",
+    timeout_s: float = 120.0,
+) -> Optional[bytes]:
+    """Convert DXF<->DWG via an optional self-hosted headless ODA HTTP endpoint.
+
+    Triggered only when ODA_CONVERTER_URL is set and non-empty.
+    Sends raw bytes via POST to:
+        {ODA_CONVERTER_URL}/convert?from=<src_ext>&to=<target_ext>&version=<acad_version>
+    with optional Authorization: Bearer <ODA_CONVERTER_TOKEN>.
+    Returns converted bytes on HTTP 200, or None when ODA_CONVERTER_URL is unset.
+    """
+    base_url = (os.environ.get("ODA_CONVERTER_URL") or "").strip()
+    if not base_url:
+        return None
+
+    src_ext = src_path.suffix.lstrip(".").lower()
+    dst_ext = target_ext.lstrip(".").lower()
+    query = urllib.parse.urlencode({"from": src_ext, "to": dst_ext, "version": acad_version})
+    url = f"{base_url.rstrip('/')}/convert?{query}"
+
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "X-Filename": src_path.name,
+    }
+    token = (os.environ.get("ODA_CONVERTER_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    data = src_path.read_bytes()
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"Remote ODA converter failed (HTTP {exc.code}) at {base_url}: {detail or exc.reason}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Remote ODA converter unreachable at {base_url}: {exc.reason}") from exc
+
+    if status != 200:
+        raise RuntimeError(f"Remote ODA converter returned unexpected HTTP {status} at {base_url}.")
+    if not body:
+        raise RuntimeError(f"Remote ODA converter returned empty response from {base_url}.")
+    return body
+
+
 def convert_dxf_to_dwg(
     dxf_path: Union[str, Path],
     dwg_path: Union[str, Path],
     acad_version: str = "ACAD2018",
 ) -> Path:
-    """Convert a DXF file to DWG using ODA File Converter."""
+    """Convert a DXF file to DWG using remote self-hosted ODA or local ODA File Converter."""
+    dxf_path = Path(dxf_path).resolve()
+    dwg_path = Path(dwg_path).resolve()
+
+    remote_bytes = _convert_via_remote_oda(dxf_path, "dwg", acad_version=acad_version)
+    if remote_bytes is not None:
+        dwg_path.parent.mkdir(parents=True, exist_ok=True)
+        dwg_path.write_bytes(remote_bytes)
+        return dwg_path
+
     oda = find_oda_converter()
     if oda is None:
         raise ODANotFoundError(
             "ODA File Converter not found. Install it from "
-            "https://www.opendesign.com/guestfiles/oda_file_converter "
-            "or set the ODA_FILE_CONVERTER environment variable to the executable path."
+            "https://www.opendesign.com/guestfiles/oda_file_converter, "
+            "set ODA_FILE_CONVERTER to the executable path, "
+            "or set ODA_CONVERTER_URL to a self-hosted headless ODA service "
+            "(see references/self-host-oda.md)."
         )
 
-    dxf_path = Path(dxf_path).resolve()
-    dwg_path = Path(dwg_path).resolve()
     dwg_path.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="ease_oda_") as tmp:
@@ -712,17 +776,26 @@ def convert_dxf_to_dwg(
 
 
 def convert_dwg_to_temp_dxf(dwg_path: Union[str, Path]) -> Tuple[Path, tempfile.TemporaryDirectory]:
-    """Convert a DWG file to a temporary DXF using ODA File Converter.
+    """Convert a DWG file to a temporary DXF using remote self-hosted ODA or local ODA.
 
     Caller must clean up the returned TemporaryDirectory.
     """
+    src = Path(dwg_path).resolve()
+    remote_bytes = _convert_via_remote_oda(src, "dxf", acad_version="ACAD2018")
+    if remote_bytes is not None:
+        tmp = tempfile.TemporaryDirectory(prefix="ease_dwg_")
+        dxf_out = Path(tmp.name) / (src.stem + ".dxf")
+        dxf_out.write_bytes(remote_bytes)
+        return dxf_out, tmp
+
     oda = find_oda_converter()
     if oda is None:
         raise ODANotFoundError(
             "ODA File Converter is required to read .dwg files. "
-            "Pass a .dxf file or install ODA File Converter."
+            "Pass a .dxf file, install ODA File Converter, "
+            "or set ODA_CONVERTER_URL to a self-hosted headless ODA service "
+            "(see references/self-host-oda.md)."
         )
-    src = Path(dwg_path).resolve()
     tmp = tempfile.TemporaryDirectory(prefix="ease_dwg_")
     try:
         in_dir = Path(tmp.name) / "in"

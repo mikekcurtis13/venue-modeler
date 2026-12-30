@@ -366,3 +366,161 @@ def test_cli_json_with_diff_and_missing_baseline_exits_2(tmp_path: Path, capsys)
     d_empty = diff_models(check_model(p_empty), check_model(p1))
     assert d_empty["bbox_deltas_ft"] is None
     assert d_empty["volume_delta_ft3"] is None
+
+
+def test_expect_dimensions_sanity_receipt_and_errors(tmp_path: Path, capsys):
+    import json
+    import pytest
+
+    m = RoomModel(units="ft")
+    outline = [(-25, -60), (25, -60), (25, 18), (-25, 18)]
+    m.floor(outline, z=0.0)
+    m.ceiling(outline, z=20.0)
+    m.walls_around(outline, z_bottom=0.0, z_top=20.0)
+    m.prism([(-20, 0), (20, 0), (20, 18), (-20, 18)], z_bottom=0.0, z_top=3.0, layer="STAGE", skip_sides=[2])
+    m.audience([(-22, -56), (22, -56), (22, -4), (-22, -4)], z=0.0)
+    p = tmp_path / "hall.dxf"
+    m.save_dxf(p)
+
+    # Matching expectations PASS + print Sanity Receipt
+    rc = check_model_main([
+        str(p),
+        "--expect", "width=50,depth=78,house_depth=60,stage_depth=18,stage_height=3,ceiling_max=20",
+        "--no-preview",
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "=== Sanity Receipt ===" in out
+    assert "6/6 PASSED" in out
+
+    # Mismatch FAILS with exit code 1 and appears in JSON
+    rc_bad = check_model_main([str(p), "--expect", "width=40", "--json"])
+    assert rc_bad == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is False
+    assert payload["measured_dims_ft"]["width"] == pytest.approx(50.0, abs=0.05)
+    assert payload["dimension_checks"][0]["passed"] is False
+
+    # Conflicting aliases, unknown keys, negative tol, NaN -> exit code 2
+    for bad_args in (
+        ["--expect", "height=20,ceiling_max=20"],
+        ["--expect", "stage_height=3,stage_top=3"],
+        ["--expect", "bogus_dim=10"],
+        ["--expect", "width=nan"],
+        ["--expect-tol", "-0.5"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            check_model_main([str(p), *bad_args, "--no-preview"])
+        assert exc.value.code == 2
+
+    # Missing STAGE layer requested via --expect fails cleanly
+    m_nostage = RoomModel(units="ft")
+    m_nostage.floor(outline, z=0.0)
+    m_nostage.ceiling(outline, z=20.0)
+    m_nostage.walls_around(outline, z_bottom=0.0, z_top=20.0)
+    p_ns = tmp_path / "nostage.dxf"
+    m_nostage.save_dxf(p_ns)
+    rep_ns = check_model(p_ns, expected_dims={"stage_height": 3.0})
+    assert not rep_ns.passed
+    assert "unavailable" in rep_ns.dimension_checks[0]["message"]
+
+    # Invalid $INSUNITS suppresses measured_dims_ft and fails --expect
+    bad_doc = ezdxf.readfile(str(p))
+    bad_doc.header["$INSUNITS"] = 6
+    p_badu = tmp_path / "meters.dxf"
+    bad_doc.saveas(str(p_badu))
+    rep_bu = check_model(p_badu, expected_dims={"width": 50.0})
+    assert not rep_bu.passed
+    assert rep_bu.measured_dims_ft["width"] is None
+
+
+def test_contextual_sanity_warnings_and_outdoor(tmp_path: Path):
+    # Tiny indoor room + audience above ceiling triggers warnings
+    m = RoomModel(units="ft")
+    o = [(-3, -3), (3, -3), (3, 3), (-3, 3)]
+    m.floor(o, z=0.0)
+    m.ceiling(o, z=6.0)
+    m.walls_around(o, z_bottom=0.0, z_top=6.0)
+    m.audience([(-2, -2), (2, -2), (2, 2), (-2, 2)], z=8.0)
+    p = tmp_path / "tiny.dxf"
+    m.save_dxf(p)
+
+    rep = check_model(p)
+    assert rep.passed  # heuristic warnings never fail QA
+    joined = "\n".join(rep.warnings)
+    assert "ceiling max" in joined
+    assert "room width" in joined
+    assert "exceeds ceiling" in joined
+
+    # Outdoor venue skips indoor ceiling and aspect-ratio warnings
+    m_out = RoomModel(units="ft")
+    oo = [(-10, -200), (10, -200), (10, 0), (-10, 0)]  # 10:1 aspect ratio
+    m_out.floor(oo, z=0.0)
+    m_out.walls_around(oo, z_bottom=0.0, z_top=20.0)
+    p_out = tmp_path / "outdoor_strip.dxf"
+    m_out.save_dxf(p_out)
+    rep_out = check_model(p_out, outdoor=True)
+    assert rep_out.passed
+    assert all("aspect ratio" not in w and "ceiling" not in w for w in rep_out.warnings)
+
+
+def test_cli_flag_precedence_and_html_viewer_safety(tmp_path: Path):
+    import json
+    import re
+
+    m = RoomModel(units="ft")
+    o = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(o, z=0.0)
+    m.ceiling(o, z=12.0)
+    m.walls_around(o, z_bottom=0.0, z_top=12.0)
+    # Filename with HTML injection attempt via CLI (valid POSIX filename)
+    evil_name = "room<img onerror=alert(1)>.dxf"
+    p_evil = tmp_path / evil_name
+    m.save_dxf(p_evil)
+
+    html_out = tmp_path / "evil_viewer.html"
+    rc = check_model_main([str(p_evil), "--json", "--html", str(html_out), "--expect", "width=99"])
+    assert rc == 1
+    assert html_out.is_file()
+    raw_html = html_out.read_text(encoding="utf-8")
+
+    # Zero external CDN URLs in <script> or <link>
+    assert not re.search(r"<(script|link)[^>]+https?://", raw_html, re.IGNORECASE)
+    # Raw HTML tags must NOT appear unescaped inside JSON block
+    jm = re.search(r'<script id="model-data" type="application/json">(.*?)</script>', raw_html, re.DOTALL)
+    assert jm is not None
+    payload = json.loads(jm.group(1))
+    assert payload["title"] == evil_name
+    assert payload["qa"]["passed"] is False  # badge matches final --expect failure!
+    assert "<img" not in jm.group(1).lower()
+
+    # Also test literal </script> breakout via render_html_viewer(title=...)
+    from check_model import extract_model_faces
+    from viewer_html import render_html_viewer
+    faces, _, _ = extract_model_faces(p_evil)
+    rep_evil = check_model(p_evil, expected_dims={"width": 99.0})
+    xss_title = "room</script><script>alert(1)</script>"
+    xss_html_path = render_html_viewer(faces, rep_evil, tmp_path / "xss.html", title=xss_title)
+    xss_raw = xss_html_path.read_text(encoding="utf-8")
+    jm2 = re.search(r'<script id="model-data" type="application/json">(.*?)</script>', xss_raw, re.DOTALL)
+    assert jm2 is not None
+    assert "</script>" not in jm2.group(1).lower()
+    assert json.loads(jm2.group(1))["title"] == xss_title
+
+    # Check flag precedence: default creates both, --no-html skips HTML, --no-preview skips both
+    p_std = tmp_path / "std.dxf"
+    m.save_dxf(p_std)
+    check_model_main([str(p_std)])
+    assert (tmp_path / "std_preview.png").is_file()
+    assert (tmp_path / "std_viewer.html").is_file()
+
+    (tmp_path / "std_preview.png").unlink()
+    (tmp_path / "std_viewer.html").unlink()
+    check_model_main([str(p_std), "--no-html"])
+    assert (tmp_path / "std_preview.png").is_file()
+    assert not (tmp_path / "std_viewer.html").is_file()
+
+    (tmp_path / "std_preview.png").unlink()
+    check_model_main([str(p_std), "--no-preview"])
+    assert not (tmp_path / "std_preview.png").is_file()
+    assert not (tmp_path / "std_viewer.html").is_file()

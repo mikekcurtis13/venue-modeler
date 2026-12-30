@@ -108,9 +108,9 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
 
     template = _extract_skill_template()
 
-    # Case 1: Project-level install at <project>/.claude/skills/ease-room-model/scripts
+    # Case 1: Project-level install at <project>/.claude/skills/acoustic-venue-model/scripts
     proj = tmp_path / "client_proj"
-    skill_scripts = proj / ".claude" / "skills" / "ease-room-model" / "scripts"
+    skill_scripts = proj / ".claude" / "skills" / "acoustic-venue-model" / "scripts"
     skill_scripts.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts" / "ease_cad.py", skill_scripts / "ease_cad.py")
 
