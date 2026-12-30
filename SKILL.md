@@ -1,5 +1,5 @@
 ---
-name: ease-room-model
+name: acoustic-venue-model
 description: >
   Build clean 3D room models (.dwg / .dxf) for AFMG EASE 5 and read/write EASE
   loudspeaker files (.xld) from architectural DWGs, DXFs, PDF drawing sets,
@@ -13,11 +13,11 @@ description: >
   planes, or to make, import, or check an .xld speaker file.
 ---
 
-# EASE 5 Room Model & Loudspeaker Skill
+# Acoustic Venue Model & Multi-Platform Export Skill
 
-Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or triangle-soup CAD exports into a **clean 3D room model (`.dwg` / `.dxf`)** ready for AFMG EASE 5, and exchange loudspeaker coordinates/aiming via **`.xld`**.
+Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or triangle-soup CAD exports into a **clean canonical 3D room model (`.dwg` / `.dxf`)** for **AFMG EASE 5**, inspect it in a **self-contained interactive 3D HTML viewer**, verify real-world dimensions, export to other acoustic platforms (**Fulcrum One, MAPP 3D, JBL Venue Synthesis, CODA Audio, Universal / SketchUp, EASE Focus 3**), and exchange loudspeaker coordinates/aiming via **`.xld`**.
 
-"Clean" means acoustically relevant geometry only, with **one `POLYLINE` polyface entity per flat surface** (a small church is ~20 faces; a large event center ~150–300 faces) — never `3DFACE` triangle soup.
+"Clean" means acoustically relevant geometry only, with **one `POLYLINE` polyface entity per flat surface** in the canonical EASE 5 model (a small church is ~20 faces; a large event center ~150–300 faces) — never `3DFACE` triangle soup. *(Other targets such as MAPP 3D and Universal / SketchUp DXF intentionally export triangulated `3DFACE`s derived from that clean canonical model.)*
 
 ---
 
@@ -30,7 +30,7 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
   - `matplotlib >= 3.7.0`
 - **Optional:**
   - `pymupdf` (`pip install pymupdf`) — required for `scripts/pdf_tools.py`
-  - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with the `ODA_FILE_CONVERTER` environment variable. Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
+  - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with `ODA_FILE_CONVERTER`. To avoid desktop GUI popups on macOS, you can optionally point `ODA_CONVERTER_URL` (and `ODA_CONVERTER_TOKEN`) at your own private headless Linux container (Docker / Railway) — see [`references/self-host-oda.md`](references/self-host-oda.md). Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
 - If the skill isn't in `~/.claude/skills`, set `EASE_SKILL_DIR` to its `scripts` folder.
 
 ---
@@ -39,7 +39,7 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 
 | Property | Standard |
 |---|---|
-| **Geometry** | One `POLYLINE` polyface per flat surface (any number of corners, including holes for flush insets). **Never `3DFACE` triangles.** |
+| **Geometry** | **Canonical EASE 5:** One `POLYLINE` polyface per flat surface (any number of corners, including holes for flush insets). Never `3DFACE` triangles in canonical EASE 5 models. |
 | **Units** | **Inches** (`$INSUNITS = 1`), DWG/DXF **R2018** (`ACAD2018`). (`ease_cad.RoomModel` accepts feet by default and converts to inches on export.) |
 | **Origin** | `X = 0` on room centerline (`+X` house right, `-X` house left). `Y = 0` at downstage edge (`+Y` stage/upstage, `-Y` house/audience). `Z = 0` at main audience floor (`+Z` up). Gyms and stadiums use center court or midfield. |
 | **Normals** | Point **into the room** (inward). |
@@ -52,11 +52,18 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 
 ## 8-Step Workflow
 
-### 1. Check Existing Project & EASE Files
+### 1. Check Existing Project & Minimal-Input Kickoff
 Look for any existing EASE model or CAD work in the project folder. If a designer has already edited a model, build on their file and **never overwrite it**.
 
-### 2. Triage the Sources
+Accept whatever source assets the user hands you (PDF set, DWG/DXF, SketchUp, site photos, laser notes, or venue address for aerial + lidar). Ask **one brief kickoff question** only for what isn't already stated:
+- **Export targets?** Default is **EASE 5** (`.dwg`/`.dxf`). Optional additional targets: **Fulcrum One**, **MAPP 3D**, **JBL Venue Synthesis**, **CODA Audio**, **Universal / SketchUp**, or **EASE Focus 3**.
+- **Room scope?** Only ask when a drawing set contains multiple rooms.
+- **Indoor closed shell vs. outdoor open?** Infer from the venue type; confirm only if ambiguous.
+
+### 2. Triage the Sources & Lock Scale
 Index PDF drawing sets, survey client DWGs, and identify the authoritative sheets: floor plan, reflected ceiling plan (RCP), building sections, interior elevations, and finish schedule. See [`references/sources.md`](references/sources.md) for source-specific workflows (DWG, vector PDF, scans, site photos, SketchUp, civil/stadium DWGs, USGS lidar + Esri aerial, and EASE Focus `.fc3`).
+
+**Scale Lock:** When calibrating PDFs or 2D CAD drawings, prefer **two independent dimensioned references** (ideally along perpendicular axes). Use nominal architectural features (3'-0" single door, 2'×4' ceiling tile) only as plausibility checks — never let a short door width override a long dimensioned string. If two references disagree by >3%, stop and investigate before modeling. When only one dimension exists (e.g., scans or field sketches), document it as a single-reference `[ASSUMED]` scale in `MODEL NOTES.txt`.
 
 ### 3. Confirm Scope
 When a drawing set contains multiple rooms (sanctuary + fellowship hall + gym), confirm which room(s) the PA serves before modeling. Decide whether connected volumes (lobby, balcony, bar, cry room) are modeled or sealed off with an `OPENING` face.
@@ -83,8 +90,12 @@ if importlib.util.find_spec("ease_cad") is None:
     if os.environ.get("EASE_SKILL_DIR"):
         candidates.append(Path(os.environ["EASE_SKILL_DIR"]))
     for ancestor in [here, *here.parents]:
+        candidates.append(ancestor / ".claude/skills/acoustic-venue-model/scripts")
+        candidates.append(ancestor / ".agents/skills/acoustic-venue-model/scripts")
         candidates.append(ancestor / ".claude/skills/ease-room-model/scripts")
     candidates.extend([
+        Path.home() / ".claude/skills/acoustic-venue-model/scripts",
+        Path.home() / ".agents/skills/acoustic-venue-model/scripts",
         Path.home() / ".claude/skills/ease-room-model/scripts",
         here / "scripts",
     ])
@@ -134,27 +145,49 @@ m.audience([(-22, -56), (22, -56), (22, -4), (-22, -4)], z=0.0, layer="AUDIENCE"
 m.save("EASE_Model/Venue_R1.dwg")
 ```
 
-### 6. Check & Visually Inspect
-Run `scripts/check_model.py` on the exported DXF/DWG:
+### 6. Check Dimensions & Inspect Interactively (PNG + HTML Viewer)
+Run `scripts/check_model.py` on the exported DXF/DWG, passing your Step 4 control dimensions with `--expect`:
 
 ```bash
-python scripts/check_model.py "EASE_Model/Venue_R1.dxf" --preview "EASE_Model/Venue_R1_preview.png"
+python scripts/check_model.py "EASE_Model/Venue_R1.dxf" \
+  --expect width=50,depth=78,house_depth=60,stage_depth=18,stage_height=3,ceiling_min=18,ceiling_max=24
 
 # On revisions (_R2, _R3, ...), diff against the previous revision to catch collateral changes
 python scripts/check_model.py "EASE_Model/Venue_R2.dxf" --diff "EASE_Model/Venue_R1.dxf"
 ```
 
-- Fix every `[ERROR]` (units, `3DFACE`s, non-planar faces, overlaps, open edges, flipped normals) until it exits `0`. Each failing check prints localized `(x, y, z)` coordinates in feet (full list with `--json`) and overlays open/flipped edges directly onto the preview PNG.
+- By default, `check_model.py` writes **both** a 4-view preview PNG (`<model>_preview.png`) and a **self-contained offline interactive 3D HTML viewer** (`<model>_viewer.html`). Use `--no-html` to skip only the HTML, or `--no-preview` to skip both.
+- Fix every `[ERROR]` (units, `3DFACE`s, non-planar faces, overlaps, open edges, flipped normals, and `--expect` dimension mismatches) until it exits `0`. Review the printed **Sanity Receipt** (footprint, house/stage breakdown, heights, volume) and any advisory architectural `[WARN]`s.
 - Use `--outdoor` for open-air venues (stadiums, amphitheaters).
-- Open and visually inspect the 4-view preview PNG (Plan, Front Elevation, Side Section, 3D Isometric) to verify proportions, stage placement, roof pitch, and audience coverage.
+- Open `<model>_viewer.html` in a browser to orbit, toggle layers, adjust X-ray opacity, inspect inward normal arrows, and click-measure key dimensions (`ft-in` / `m`).
 
-### 7. Deliver
-Place deliverables in the project's EASE model folder:
+### 7. Deliver & Export to Other Targets
+Place canonical EASE 5 deliverables in the project's EASE model folder:
 - `<Project>_R1.dwg` and `<Project>_R1.dxf`
-- `<Project>_R1_preview.png`
+- `<Project>_R1_preview.png` and `<Project>_R1_viewer.html`
 - `build_ease_model.py`
-- `MODEL NOTES.txt` documenting: source files/sheets, coordinate origin, key dimensions & heights, suggested EASE acoustic materials per layer, explicit assumptions, and revision log.
+- `MODEL NOTES.txt` documenting: source files/sheets, scale references, coordinate origin, key dimensions & heights, suggested EASE acoustic materials per layer, explicit assumptions, and revision log.
 - Save subsequent revisions as `_R2`, `_R3`, … alongside previous versions without overwriting.
+
+If the user requested additional software targets, export from the validated canonical EASE 5 DXF/DWG with `scripts/export_model.py`:
+
+```bash
+python scripts/export_model.py "EASE_Model/Venue_R1.dxf" \
+  --targets fulcrum,mapp3d,jbl,coda,universal,ease-focus-3 \
+  --out-dir "EASE_Model/exports"
+```
+
+| Target | Alias(es) | Output | Status / Notes |
+|---|---|---|---|
+| `ease5` | `ease` | R2018 `.dxf` (+ `.dwg` via ODA) | **Verified** canonical AFMG EASE 5 (and Danley in EASE 5). |
+| `fulcrum` | `fulcrum-one` | R2013 `.dxf` (`3DFACE`; `--polyface` optional), ft/m, `+90° Z` | **Provisional** — verify normals/units on import; enable Mapping on `AUDIENCE`. |
+| `mapp3d` | `mapp` | R2013 `.dxf` (`3DFACE` only), ft/m, `+90° Z` | **Provisional** — drawing reference only; add prediction planes/ear offset inside MAPP 3D. |
+| `jbl` | `venue-synthesis` | R2013 `.dxf` (`3DFACE`), ft/m, `180° Z` | **Provisional** — verify orientation on first Venue Synthesis import. |
+| `coda` | `coda-audio` | R2013 `.dxf` + `.obj`/`.mtl`, m/ft | **Provisional** — verify venue import support, units, and axes in System Optimiser. |
+| `universal` | `sketchup`, `universal-sketchup` | R2013 `.dxf` + Z-up `.obj`/`.mtl`, ft/m | Generic bridge to SketchUp plugins (**d&b ArrayCalc Exchange `.dbacv`**, **Danley Direct**, **L-Acoustics Soundvision SU4SV**, **Adamson Blueprint AV**). |
+| `ease-focus-3` | `focus3` | `.csv` + `.md` manual-entry worksheet + zero-margin `.png` underlay | **Distinct from EASE 5** (Focus 3 has no 3D DXF import). Use `--group-tiers` to simplify stepped audience sections. |
+
+*Roadmap:* **RCF RDShape** is not an automated export target yet (RDShape currently documents STEP as export-only rather than a 3D CAD room import workflow).
 
 ### 8. Loudspeakers (`.xld`)
 Create or inspect AFMG `.xld` loudspeaker files in the exact same room coordinate frame (load in EASE 5 via **FILE > PROJECT > ADD**):
@@ -176,8 +209,10 @@ python scripts/xld.py calibrate cal.xld --speaker "<Exact GLL Display Name>"
 
 | Script | Purpose |
 |---|---|
-| `scripts/ease_cad.py` | Room builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), automatic T-junction welding, DXF R2018 + ODA DWG export. |
-| `scripts/check_model.py` | QA checker with localized 3D defect coordinates, `--diff` revision comparison, and 4-view preview PNG with layer colours + defect overlays. Exits non-zero on errors. |
+| `scripts/ease_cad.py` | Room builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), automatic T-junction welding, DXF R2018 + local or self-hosted headless ODA DWG export. |
+| `scripts/check_model.py` | QA validator with localized 3D defect coordinates, `--expect` dimension checks, architectural sanity warnings, Sanity Receipt, `--diff` revision comparison, 4-view preview PNG, and interactive HTML viewer hook. Exits non-zero on errors. |
+| `scripts/viewer_html.py` | Generates a self-contained zero-CDN offline WebGL 3D HTML viewer with orbit/presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, and QA/defect HUD. |
+| `scripts/export_model.py` | Multi-target exporter from canonical EASE 5 models to `ease5`, `fulcrum`, `mapp3d`, `jbl`, `coda`, `universal`/`sketchup` (DXF + OBJ/MTL), and `ease-focus-3` (worksheet CSV/MD + calibrated PNG underlay). |
 | `scripts/merge_coplanar.py` | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | `scripts/inspect_cad.py` | Surveys client DWGs/DXFs, renders coordinate-grid plots, dumps wall line coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
 | `scripts/pdf_tools.py` | Indexes PDF drawing sets with thumbnails, renders full sheets or full-DPI `--crop` regions with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |

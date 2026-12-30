@@ -61,6 +61,12 @@ Every project arrives with different source material. Use the matching workflow 
 - Count ceiling grid tiles or structural bays along length and width to cross-check proportions.
 - Model the clean macro shell only; mark every photo-derived height as `[ASSUMED]` in `MODEL NOTES.txt` so the designer knows which numbers to verify on site.
 
+### Laser Distance + Angle Shots & OK-Sound On-Axis App
+- Field shots recorded as `(distance, angle_deg)` from a laser disto / inclinometer (or exported from the **OK-Sound On-Axis** iOS app in *Venue*, *Planes*, or *On-Axis Profiles* mode) convert directly to horizontal depth and floor elevation:
+  - `run = distance * cos(radians(angle_deg))` (plus any `depth_offset` from origin)
+  - `z = instrument_height + height_offset + distance * sin(radians(angle_deg)) - seat_height` (set `seat_height = 0` when shooting floor directly)
+- **Using On-Axis exports as inputs:** On-Axis captures listener/audience planes fast on site (supporting Bluetooth Leica/Bosch lasers and exporting to formats such as d&b ArrayCalc, Soundvision, MAPP 3D, JBL Venue Synthesis, RCF RDShape, and DAE). Drop the exported DXF/DAE or profile table alongside room width/ceiling measurements so this skill can wrap those measured audience planes in a clean, closed acoustic shell for EASE 5 (and re-export cleanly to other targets).
+
 ---
 
 ## 5. SketchUp (`.skp` / `.obj`) & Triangle-Soup 3D Exports
@@ -118,7 +124,8 @@ When a client has no architectural drawings (common for outdoor amphitheaters, s
 - **Electrical / MEP / Lighting / Rigging Drawings (`E-` / `M-` / `S-` sheets):**
   - Electrical Reflected Ceiling Plans (RCPs) and structural steel plans often carry the **exact ceiling cloud heights, soffit drops, truss/bar-joist trim heights, and catwalk elevations** missing from architectural floor plans. Cross-check `AFF` (Above Finished Floor) tags via `inspect_cad.py text` or `pdf_tools.py render`.
 - **Integrator Acoustic Projects (EASE Focus `.fc3`, d&b ArrayCalc, L-Acoustics Soundvision):**
-  - **EASE Focus `.fc3`** is a ZIP archive containing XML audience polygons and array coordinates/angles; export loudspeakers as `.xld` (or convert coordinates to CSV → `scripts/xld.py write`).
-  - **ArrayCalc** exports AFMG `.xld` natively (readable directly by `scripts/xld.py read`).
+  - **EASE Focus `.fc3`** holds audience polygons and array coordinates/angles; export loudspeakers as `.xld` (or convert coordinates to CSV → `scripts/xld.py write`). To go the other direction (canonical EASE 5 room → **EASE Focus 3** manual-entry zone worksheet + calibrated top-view PNG underlay), run `python scripts/export_model.py <model.dxf> --targets ease-focus-3`.
+  - **ArrayCalc** exports AFMG `.xld` natively (readable directly by `scripts/xld.py read`). To go from canonical EASE 5 → ArrayCalc (`.dbacv`) or Danley Direct, export `--targets universal` (DXF + OBJ/MTL) and pass through SketchUp plugins.
   - **Soundvision** exports `.dxf` room geometry (run through `scripts/merge_coplanar.py`) and text/CSV speaker tables (convert to CSV → `scripts/xld.py write`).
   - **EASE 5 `.eprj`** files are encrypted — ask the integrator for `.dxf`/`.dwg` room export + `.xld` loudspeaker export.
+  - **Headless DWG conversion:** To avoid desktop ODA popups during background runs, see [`references/self-host-oda.md`](self-host-oda.md).

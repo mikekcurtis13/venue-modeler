@@ -1,6 +1,6 @@
-# EASE 5 Room Model Skill
+# Acoustic Venue Model Skill
 
-An open-source **Agent Skill** and Python toolkit for turning architectural drawings, PDFs, scans, site photos, SketchUp models, civil drawings, USGS lidar, or EASE Focus projects into clean 3D room models (`.dwg` / `.dxf`) for **AFMG EASE 5** — plus reading, writing, and validating **`.xld`** loudspeaker files in the same coordinate frame.
+An open-source **Agent Skill** and Python toolkit for turning architectural drawings, PDFs, scans, site photos, SketchUp models, civil drawings, USGS lidar, or EASE Focus projects into clean canonical 3D room models (`.dwg` / `.dxf`) for **AFMG EASE 5** — with an offline **interactive 3D HTML viewer**, self-checking control dimensions, multi-target export (**Fulcrum One, MAPP 3D, JBL Venue Synthesis, CODA Audio, Universal / SketchUp, EASE Focus 3**), and bidirectional **`.xld`** loudspeaker tooling.
 
 ## Quick Install (Paste into Your AI Agent)
 
@@ -20,11 +20,12 @@ npx skills add mikekcurtis13/ease-room-drawing
 
 Raw CAD and SketchUp exports import into EASE 5 as hundreds or thousands of `3DFACE` triangles with flipped normals, open edges, wrong units, and cluttered non-acoustic detail. This skill builds **clean, acoustically relevant room models**:
 
-- **One `POLYLINE` polyface per flat surface** (20 faces for a small church, 150–300 for a large event center) — never `3DFACE` triangles.
+- **One `POLYLINE` polyface per flat surface** in canonical EASE 5 models (20 faces for a small church, 150–300 for a large event center) — never `3DFACE` triangles. *(Other export targets such as MAPP 3D and Universal / SketchUp intentionally emit clean `3DFACE`s derived from that model.)*
 - **Standard EASE coordinate frame:** `X = 0` centerline, `Y = 0` downstage edge (`+Y` stage, `-Y` house), `Z = 0` main audience floor, **inches**, **DWG/DXF R2018**.
 - **Inward-pointing normals** and **automatic T-junction welding** (concave/L-shaped room safe via `walls_around()`).
 - **Surface-role layers** (`FLOOR`, `WALLS`, `CEILING`, `STAGE`, `BALCONY`, `GLASS`, `ACOUSTIC PANEL`, `AUDIENCE …`) for one-click material assignment in EASE 5.
-- **Built-in QA + 4-view preview PNG** (`check_model.py`) that catches flipped normals, open edges, non-planar faces, and unit errors before you ever open EASE.
+- **Built-in QA + 4-view PNG + offline interactive 3D HTML viewer** (`check_model.py` + `viewer_html.py`) with `--expect` dimension verification, Sanity Receipt, layer toggles, X-ray opacity, normal arrows, and a click-to-measure tape tool.
+- **Multi-target export** (`export_model.py`) to **EASE 5**, **Fulcrum One**, **MAPP 3D**, **JBL Venue Synthesis**, **CODA Audio**, **Universal / SketchUp** (plugin bridge to d&b ArrayCalc Exchange `.dbacv`, Danley Direct, Soundvision SU4SV, Adamson Blueprint AV), and **EASE Focus 3** (simplified manual-entry CSV/MD worksheet + calibrated top-view PNG underlay). *RCF RDShape is on the roadmap once RCF ships native 3D venue import.*
 - **Bidirectional `.xld` loudspeaker tooling** (`xld.py`) so speaker positions, aiming, and audience-hit checks stay synced with the room model.
 
 ---
@@ -35,7 +36,7 @@ This repository follows the open **Agent Skills** format (`SKILL.md` at the repo
 
 ```bash
 # Clone into your agent's skills directory (example: Claude Code global skills)
-git clone https://github.com/mikekcurtis13/ease-room-drawing.git ~/.claude/skills/ease-room-model
+git clone https://github.com/mikekcurtis13/ease-room-drawing.git ~/.claude/skills/acoustic-venue-model
 
 # Or install Python dependencies in a virtual environment
 cd ease-room-drawing
@@ -45,13 +46,15 @@ pip install -r requirements.txt
 pip install pymupdf          # Optional: for scripts/pdf_tools.py
 ```
 
-### Optional: ODA File Converter (for `.dwg` export/import)
+### Optional: ODA File Converter (Local or Self-Hosted Headless Linux / Railway)
 
-`ezdxf` natively reads and writes DXF R2018. To automatically convert `.dxf ↔ .dwg`, install the free [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter). The toolkit auto-detects the newest installed version on Windows, macOS, and Linux, or you can set:
+`ezdxf` natively reads and writes DXF R2018/R2013. To automatically convert `.dxf ↔ .dwg`, install the free [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter). The toolkit auto-detects the newest installed version on Windows, macOS, and Linux, or you can set:
 
 ```bash
 export ODA_FILE_CONVERTER="/path/to/ODAFileConverter"
 ```
+
+If desktop ODA pops up GUI windows during background runs on macOS, you can optionally point the toolkit at **your own private** headless Linux container (Docker or Railway) with `ODA_CONVERTER_URL` and `ODA_CONVERTER_TOKEN` — see [`references/self-host-oda.md`](references/self-host-oda.md). By default, zero network requests are ever made.
 
 ---
 
@@ -70,8 +73,10 @@ python scripts/check_model.py examples/output/example_gabled_room.dxf
 
 | Script | Purpose |
 |---|---|
-| [`scripts/ease_cad.py`](scripts/ease_cad.py) | Model builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), T-junction welding, DXF + ODA DWG export. |
-| [`scripts/check_model.py`](scripts/check_model.py) | QA validator (units, origin, face counts, `3DFACE`s, planarity, overlaps, open edges, flipped faces, enclosed volume) with localized 3D defect coordinates, `--diff` revision comparison, and 4-view preview PNG with defect overlays. Exits non-zero on errors. |
+| [`scripts/ease_cad.py`](scripts/ease_cad.py) | Model builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), T-junction welding, DXF + local or self-hosted headless ODA DWG export. |
+| [`scripts/check_model.py`](scripts/check_model.py) | QA validator (units, origin, face counts, `3DFACE`s, planarity, overlaps, open edges, flipped faces, enclosed volume, `--expect` dimension checks, architectural sanity warnings, Sanity Receipt) with `--diff`, 4-view PNG, and interactive HTML viewer. Exits non-zero on errors. |
+| [`scripts/viewer_html.py`](scripts/viewer_html.py) | Self-contained zero-CDN offline WebGL 3D HTML viewer (orbit, camera presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, QA/defect HUD). |
+| [`scripts/export_model.py`](scripts/export_model.py) | Multi-target exporter (`ease5`, `fulcrum`, `mapp3d`, `jbl`, `coda`, `universal`/`sketchup`, `ease-focus-3`). |
 | [`scripts/merge_coplanar.py`](scripts/merge_coplanar.py) | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | [`scripts/inspect_cad.py`](scripts/inspect_cad.py) | Surveys client DWGs/DXFs, plots 2D coordinate grids in feet, dumps wall coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
 | [`scripts/pdf_tools.py`](scripts/pdf_tools.py) | Indexes PDF sets with thumbnails, renders full sheets or high-DPI `--crop` windows (capped at 6000 px on the long edge) with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |

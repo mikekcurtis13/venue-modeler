@@ -141,14 +141,21 @@ class QAReport:
     warnings: List[str] = field(default_factory=list)
     volume_status: str = "unreliable"  # "exact" | "approximate" | "unreliable" | "na"
     defects: Dict[str, List[Dict[str, Any]]] = field(default_factory=_empty_defects)
+    dimension_checks: List[Dict[str, Any]] = field(default_factory=list)
+    measured_dims_ft: Dict[str, Optional[float]] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
         return len(self.errors) == 0
 
 
-def _extract_polyface(entity) -> Optional[ExtractedFace]:
-    """Extract vertices, triangles, true boundary half-edges, normal, and planarity."""
+def _extract_polyface(entity, *, strict: bool = False) -> Optional[ExtractedFace]:
+    """Extract vertices, triangles, true boundary half-edges, normal, and planarity.
+
+    When strict=True, raises ValueError on dropped face records, out-of-range
+    vertex indices, malformed quads, or degenerate triangles so exporters never
+    silently lose geometry.
+    """
     layer = entity.dxf.layer.upper()
     verts: List[Tuple[float, float, float]] = []
     face_records = []
@@ -167,20 +174,38 @@ def _extract_polyface(entity) -> Optional[ExtractedFace]:
             verts.append((float(loc.x), float(loc.y), float(loc.z)))
 
     if len(verts) < 3 or not face_records:
+        if strict:
+            raise ValueError(
+                f"Polyface on layer '{layer}' has fewer than 3 vertices or no face records."
+            )
         return None
 
     arr = np.asarray(verts, dtype=float)
     triangles: List[Tuple[int, int, int]] = []
 
-    for rec in face_records:
+    for rec_idx, rec in enumerate(face_records):
         nonzero = [idx for idx in rec if idx != 0]
         if len(nonzero) < 3:
+            if strict:
+                raise ValueError(
+                    f"Polyface on layer '{layer}' face record #{rec_idx} has fewer than 3 vertices."
+                )
             continue
         abs_idx = [abs(idx) - 1 for idx in nonzero]
         if any(i < 0 or i >= len(verts) for i in abs_idx):
+            if strict:
+                raise ValueError(
+                    f"Polyface on layer '{layer}' face record #{rec_idx} references out-of-range vertex index."
+                )
             continue
 
         if len(abs_idx) == 3:
+            if len(set(abs_idx)) < 3:
+                if strict:
+                    raise ValueError(
+                        f"Polyface on layer '{layer}' face record #{rec_idx} is degenerate (repeated vertex)."
+                    )
+                continue
             triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
         elif len(abs_idx) == 4:
             # Handle both convex and concave quads cleanly
@@ -199,19 +224,32 @@ def _extract_polyface(entity) -> Optional[ExtractedFace]:
                         abs_idx.reverse()
                     for t0, t1, t2 in triangulate_polygon_2d(q_2d):
                         triangles.append((abs_idx[t0], abs_idx[t1], abs_idx[t2]))
-            except Exception:
+            except Exception as exc:
+                if strict:
+                    raise ValueError(
+                        f"Polyface on layer '{layer}' quad record #{rec_idx} could not be triangulated: {exc}"
+                    ) from exc
                 triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
                 triangles.append((abs_idx[0], abs_idx[2], abs_idx[3]))
 
     if not triangles:
+        if strict:
+            raise ValueError(f"Polyface on layer '{layer}' yielded no valid triangles.")
         return None
 
     # Compute area-weighted normal
     normal_sum = np.zeros(3, dtype=float)
     for i0, i1, i2 in triangles:
-        normal_sum += np.cross(arr[i1] - arr[i0], arr[i2] - arr[i0])
+        tri_cross = np.cross(arr[i1] - arr[i0], arr[i2] - arr[i0])
+        if strict and float(np.linalg.norm(tri_cross)) < 1e-10:
+            raise ValueError(
+                f"Polyface on layer '{layer}' contains a degenerate zero-area triangle."
+            )
+        normal_sum += tri_cross
     n_len = float(np.linalg.norm(normal_sum))
     if n_len < 1e-10:
+        if strict:
+            raise ValueError(f"Polyface on layer '{layer}' has zero-length aggregate normal.")
         return None
     normal = normal_sum / n_len
 
@@ -381,13 +419,365 @@ def _pt_in_to_ft(pt: Sequence[float]) -> List[float]:
     return [float(pt[0] / 12.0), float(pt[1] / 12.0), float(pt[2] / 12.0)]
 
 
+def extract_model_faces(
+    path: Union[str, Path],
+    *,
+    strict: bool = False,
+) -> Tuple[List[ExtractedFace], int, Dict[str, Any]]:
+    """Extract POLYLINE polyfaces from a DXF/DWG model in raw DXF units (inches for EASE 5).
+
+    Returns (faces, insunits_code, meta) where meta records 'three_d_face_count'
+    and 'unmerged_other'. When strict=True, raises ValueError on any dropped
+    polyface geometry or unmerged 3DFACE/MESH/INSERT/3DSOLID entities.
+    """
+    src = Path(path)
+    tmp_ctx = None
+    try:
+        if src.suffix.lower() == ".dwg":
+            dxf_path, tmp_ctx = convert_dwg_to_temp_dxf(src)
+        else:
+            dxf_path = src
+
+        doc = ezdxf.readfile(str(dxf_path))
+        units_code = int(doc.header.get("$INSUNITS", 0))
+        msp = doc.modelspace()
+
+        three_d_face_count = 0
+        unmerged_other: Counter = Counter()
+        faces: List[ExtractedFace] = []
+
+        for ent in msp:
+            dxftype = ent.dxftype()
+            if dxftype == "3DFACE":
+                three_d_face_count += 1
+            elif dxftype == "POLYLINE" and ent.is_poly_face_mesh:
+                ef = _extract_polyface(ent, strict=strict)
+                if ef is not None:
+                    ef.face_index = len(faces)
+                    faces.append(ef)
+            elif dxftype in ("MESH", "INSERT", "3DSOLID", "SURFACE", "BODY"):
+                unmerged_other[dxftype] += 1
+
+        if strict:
+            if three_d_face_count > 0:
+                raise ValueError(
+                    f"Model contains {three_d_face_count} unmerged 3DFACE entities. "
+                    "Convert to canonical EASE 5 polyfaces before multi-target export."
+                )
+            if unmerged_other:
+                summary = ", ".join(f"{cnt} {et}" for et, cnt in sorted(unmerged_other.items()))
+                raise ValueError(
+                    f"Model contains unsupported non-polyface entities: {summary}."
+                )
+            if not faces:
+                raise ValueError("No POLYLINE polyface surfaces found in modelspace.")
+
+        meta = {
+            "three_d_face_count": three_d_face_count,
+            "unmerged_other": dict(unmerged_other),
+        }
+        return faces, units_code, meta
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+_EXPECT_CANONICAL_KEYS: Dict[str, str] = {
+    "width": "width",
+    "depth": "depth",
+    "house_depth": "house_depth",
+    "stage_depth": "stage_depth",
+    "height": "height",
+    "ceiling_max": "ceiling_max",
+    "ceiling_min": "ceiling_min",
+    "stage_height": "stage_height",
+    "stage_top": "stage_height",
+    "floor_min": "floor_min",
+}
+
+
+def _format_feet_inches(val_ft: float) -> str:
+    sign = "-" if val_ft < 0 else ""
+    total_in = int(round(abs(val_ft) * 12.0))
+    ft, rem_in = divmod(total_in, 12)
+    return f"{sign}{ft}'-{rem_in}\""
+
+
+def _compute_measured_dims_ft(
+    structural: Sequence[ExtractedFace],
+    audience: Sequence[ExtractedFace],
+    *,
+    units_ok: bool,
+) -> Dict[str, Optional[float]]:
+    """Compute non-circular room dimensions in feet from structural faces only."""
+    keys = (
+        "width",
+        "depth",
+        "house_depth",
+        "stage_depth",
+        "floor_min",
+        "stage_height",
+        "ceiling_min",
+        "ceiling_max",
+        "height",
+    )
+    if not units_ok or not structural:
+        return {k: None for k in keys}
+
+    struct_pts = np.vstack([np.asarray(f.vertices, dtype=float) for f in structural]) / 12.0
+    x_min, y_min, z_min = struct_pts.min(axis=0)
+    x_max, y_max, z_max = struct_pts.max(axis=0)
+
+    floor_faces = [f for f in structural if f.layer == "FLOOR"]
+    floor_min: Optional[float] = None
+    if floor_faces:
+        f_pts = np.vstack([np.asarray(f.vertices, dtype=float) for f in floor_faces]) / 12.0
+        floor_min = float(f_pts[:, 2].min())
+
+    stage_faces = [f for f in structural if f.layer == "STAGE"]
+    stage_depth: Optional[float] = None
+    stage_height: Optional[float] = None
+    if stage_faces:
+        s_pts = np.vstack([np.asarray(f.vertices, dtype=float) for f in stage_faces]) / 12.0
+        stage_depth = float(s_pts[:, 1].max() - s_pts[:, 1].min())
+        base_z = floor_min if floor_min is not None else 0.0
+        stage_height = float(s_pts[:, 2].max() - base_z)
+
+    ceil_faces = [f for f in structural if f.layer == "CEILING"]
+    ceiling_min: Optional[float] = None
+    ceiling_max: Optional[float] = None
+    if ceil_faces:
+        c_pts = np.vstack([np.asarray(f.vertices, dtype=float) for f in ceil_faces]) / 12.0
+        ceiling_min = float(c_pts[:, 2].min())
+        ceiling_max = float(c_pts[:, 2].max())
+
+    house_depth: Optional[float] = float(-y_min) if y_min < 0 else None
+    height = ceiling_max if ceiling_max is not None else float(z_max - z_min)
+
+    return {
+        "width": float(x_max - x_min),
+        "depth": float(y_max - y_min),
+        "house_depth": house_depth,
+        "stage_depth": stage_depth,
+        "floor_min": floor_min,
+        "stage_height": stage_height,
+        "ceiling_min": ceiling_min,
+        "ceiling_max": ceiling_max,
+        "height": height,
+    }
+
+
+def _normalize_expected_dims(expected_dims: Dict[str, Any]) -> Dict[str, float]:
+    """Validate expected dimension keys, aliases, and finite float values."""
+    normalized: Dict[str, float] = {}
+    seen_sources: Dict[str, str] = {}
+
+    for raw_key, raw_val in expected_dims.items():
+        key = str(raw_key).strip().lower()
+        if key not in _EXPECT_CANONICAL_KEYS:
+            allowed = ", ".join(sorted(_EXPECT_CANONICAL_KEYS))
+            raise ValueError(f"Unknown expected dimension key '{raw_key}'. Allowed keys: {allowed}.")
+        if isinstance(raw_val, bool):
+            raise ValueError(f"Expected dimension '{raw_key}' must be a finite number, got {raw_val!r}.")
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Expected dimension '{raw_key}' must be numeric, got {raw_val!r}.") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Expected dimension '{raw_key}' must be finite, got {raw_val!r}.")
+
+        canon = _EXPECT_CANONICAL_KEYS[key]
+        if canon in seen_sources and seen_sources[canon] != key:
+            raise ValueError(
+                f"Conflicting expected dimension aliases '{seen_sources[canon]}' and '{key}'."
+            )
+        if key == "height" and "ceiling_max" in seen_sources:
+            raise ValueError("Conflicting expected dimension keys 'height' and 'ceiling_max'.")
+        if key == "ceiling_max" and "height" in seen_sources:
+            raise ValueError("Conflicting expected dimension keys 'height' and 'ceiling_max'.")
+        seen_sources[canon] = key
+        normalized[key] = val
+
+    return normalized
+
+
+def _parse_expect_spec(specs: Sequence[str]) -> Dict[str, float]:
+    """Parse repeatable comma-separated 'key=val' CLI strings."""
+    out: Dict[str, float] = {}
+    for spec in specs:
+        for part in spec.split(","):
+            item = part.strip()
+            if not item:
+                continue
+            if "=" not in item:
+                raise ValueError(f"Invalid --expect entry '{item}' (expected key=value).")
+            k, v = item.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if not k or not v:
+                raise ValueError(f"Invalid --expect entry '{item}' (expected key=value).")
+            try:
+                fv = float(v)
+            except ValueError as exc:
+                raise ValueError(f"Non-numeric value for --expect '{k}={v}'.") from exc
+            if not math.isfinite(fv):
+                raise ValueError(f"Non-finite value for --expect '{k}={v}'.")
+            out[k] = fv
+    return _normalize_expected_dims(out)
+
+
+def _evaluate_expected_dims(
+    expected_dims: Dict[str, Any],
+    measured: Dict[str, Optional[float]],
+    *,
+    units_ok: bool,
+    tol_ft: float,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    if not math.isfinite(tol_ft) or tol_ft < 0.0:
+        raise ValueError(f"--expect-tol must be a finite non-negative number, got {tol_ft!r}.")
+
+    norm_expected = _normalize_expected_dims(expected_dims)
+    checks: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    for key, exp_val in norm_expected.items():
+        if not units_ok:
+            msg = "Cannot verify physical dimension while $INSUNITS != 1 (inches)."
+            checks.append({
+                "key": key,
+                "passed": False,
+                "expected_ft": exp_val,
+                "actual_ft": None,
+                "delta_ft": None,
+                "tolerance_ft": tol_ft,
+                "message": msg,
+            })
+            errors.append(f"Dimension check failed [{key}]: {msg}")
+            continue
+
+        lookup_key = _EXPECT_CANONICAL_KEYS[key]
+        actual = measured.get(lookup_key)
+        if actual is None:
+            msg = f"Dimension '{key}' is unavailable (missing matching layer or datum)."
+            checks.append({
+                "key": key,
+                "passed": False,
+                "expected_ft": exp_val,
+                "actual_ft": None,
+                "delta_ft": None,
+                "tolerance_ft": tol_ft,
+                "message": msg,
+            })
+            errors.append(f"Dimension check failed [{key}]: {msg}")
+            continue
+
+        delta = actual - exp_val
+        passed = abs(delta) <= tol_ft
+        msg = (
+            f"expected {exp_val:.2f} ft, got {actual:.2f} ft "
+            f"(delta {delta:+.2f} ft, tol +/-{tol_ft:.2f} ft)"
+        )
+        checks.append({
+            "key": key,
+            "passed": passed,
+            "expected_ft": exp_val,
+            "actual_ft": actual,
+            "delta_ft": delta,
+            "tolerance_ft": tol_ft,
+            "message": msg,
+        })
+        if not passed:
+            errors.append(f"Dimension check failed [{key}]: {msg}")
+
+    return checks, errors
+
+
+def _architectural_sanity_warnings(
+    structural: Sequence[ExtractedFace],
+    audience: Sequence[ExtractedFace],
+    measured: Dict[str, Optional[float]],
+    *,
+    units_ok: bool,
+    outdoor: bool,
+) -> List[str]:
+    """Return contextual, non-fatal architectural sanity warnings (skipped if units invalid)."""
+    if not units_ok or not structural:
+        return []
+
+    warns: List[str] = []
+    width = measured.get("width")
+    depth = measured.get("depth")
+    ceil_max = measured.get("ceiling_max")
+    stage_h = measured.get("stage_height")
+
+    if not outdoor and ceil_max is not None:
+        if ceil_max < 8.0:
+            warns.append(
+                f"Sanity: indoor ceiling max is {ceil_max:.1f} ft (< 8 ft) — verify drawing scale/units."
+            )
+        elif ceil_max > 200.0:
+            warns.append(
+                f"Sanity: indoor ceiling max is {ceil_max:.1f} ft (> 200 ft) — verify drawing scale/units."
+            )
+
+    max_span = 1500.0 if outdoor else 600.0
+    for label, val in (("width", width), ("depth", depth)):
+        if val is None:
+            continue
+        if val < 10.0:
+            warns.append(
+                f"Sanity: room {label} is {val:.1f} ft (< 10 ft) — verify drawing scale/units."
+            )
+        elif val > max_span:
+            warns.append(
+                f"Sanity: room {label} is {val:.1f} ft (> {max_span:.0f} ft) — verify drawing scale/units."
+            )
+
+    if not outdoor and width is not None and depth is not None:
+        aspect = max(width, depth) / max(min(width, depth), 0.1)
+        if aspect > 10.0:
+            warns.append(
+                f"Sanity: indoor footprint aspect ratio is {aspect:.1f}:1 (> 10:1) — verify axes/outline."
+            )
+
+    if not outdoor and stage_h is not None:
+        if stage_h > 10.0:
+            warns.append(
+                f"Sanity: stage height is {stage_h:.1f} ft (> 10 ft) — verify stage top vs. floor datum."
+            )
+        elif stage_h < 0.25:
+            warns.append(
+                f"Sanity: stage height is {stage_h:.2f} ft (< 0.25 ft) — verify stage elevation."
+            )
+
+    if audience:
+        struct_pts = np.vstack([np.asarray(f.vertices, dtype=float) for f in structural]) / 12.0
+        s_zmin = float(struct_pts[:, 2].min())
+        aud_pts = np.vstack([np.asarray(f.vertices, dtype=float) for f in audience]) / 12.0
+        a_zmin = float(aud_pts[:, 2].min())
+        a_zmax = float(aud_pts[:, 2].max())
+        if a_zmin < s_zmin - 0.5:
+            warns.append(
+                f"Sanity: audience min Z ({a_zmin:.2f} ft) is below structural floor Z ({s_zmin:.2f} ft)."
+            )
+        if not outdoor and ceil_max is not None and a_zmax > ceil_max + 0.5:
+            warns.append(
+                f"Sanity: audience max Z ({a_zmax:.2f} ft) exceeds ceiling max Z ({ceil_max:.2f} ft)."
+            )
+
+    return warns
+
+
 def check_model(
     path: Union[str, Path],
     *,
     outdoor: bool = False,
     preview_path: Optional[Union[str, Path]] = None,
+    html_path: Optional[Union[str, Path]] = None,
+    expected_dims: Optional[Dict[str, float]] = None,
+    expect_tol_ft: float = 0.25,
 ) -> QAReport:
-    """Run all QA checks on a DXF or DWG room model and optionally render a 4-view PNG."""
+    """Run all QA checks on a DXF or DWG room model and optionally render PNG + HTML views."""
     src = Path(path)
     tmp_ctx = None
     try:
@@ -629,10 +1019,32 @@ def check_model(
             vol_status = "exact"
             vol_note = "exact (closed manifold)"
 
+        # Compute non-circular structural dimensions, dimension assertions, and sanity warnings
+        measured_dims = _compute_measured_dims_ft(structural, audience, units_ok=units_ok)
+        dimension_checks: List[Dict[str, Any]] = []
+        if expected_dims:
+            dimension_checks, exp_errors = _evaluate_expected_dims(
+                expected_dims,
+                measured_dims,
+                units_ok=units_ok,
+                tol_ft=expect_tol_ft,
+            )
+            errors.extend(exp_errors)
+
+        warnings.extend(
+            _architectural_sanity_warnings(
+                structural,
+                audience,
+                measured_dims,
+                units_ok=units_ok,
+                outdoor=outdoor,
+            )
+        )
+
         if preview_path is not None and faces:
             render_preview(faces, Path(preview_path), title=src.name, defects=defects)
 
-        return QAReport(
+        report = QAReport(
             path=str(src),
             units_code=units_code,
             units_ok=units_ok,
@@ -656,7 +1068,17 @@ def check_model(
             warnings=warnings,
             volume_status=vol_status,
             defects=defects,
+            dimension_checks=dimension_checks,
+            measured_dims_ft=measured_dims,
         )
+
+        # Render HTML viewer AFTER final QAReport is built so badge & checks match
+        if html_path is not None and faces:
+            from viewer_html import render_html_viewer
+
+            render_html_viewer(faces, report, Path(html_path), title=src.name)
+
+        return report
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
@@ -1014,6 +1436,53 @@ def _print_diff(diff: Dict[str, Any]) -> None:
         print(f"  - {lyr}: {info['baseline']} -> {info['current']} ({info['delta']:+d}){tag}")
 
 
+def _print_sanity_receipt(report: QAReport) -> None:
+    m = report.measured_dims_ft or {}
+    print("=== Sanity Receipt ===")
+    w = m.get("width")
+    d = m.get("depth")
+    if w is not None and d is not None:
+        fp = f"{w:.1f} x {d:.1f} ft ({_format_feet_inches(w)} x {_format_feet_inches(d)})"
+        parts = []
+        if m.get("house_depth") is not None:
+            parts.append(f"house {m['house_depth']:.1f} ft")
+        if m.get("stage_depth") is not None:
+            parts.append(f"stage {m['stage_depth']:.1f} ft")
+        if parts:
+            fp += " [" + ", ".join(parts) + "]"
+        print(f"Footprint:  {fp}")
+    else:
+        print("Footprint:  n/a")
+
+    h_parts = []
+    if m.get("floor_min") is not None:
+        h_parts.append(f"floor {m['floor_min']:.2f} ft")
+    if m.get("stage_height") is not None:
+        h_parts.append(f"stage {m['stage_height']:.2f} ft")
+    if m.get("ceiling_min") is not None and m.get("ceiling_max") is not None:
+        if abs(m["ceiling_max"] - m["ceiling_min"]) < 0.05:
+            h_parts.append(f"ceiling {m['ceiling_max']:.2f} ft")
+        else:
+            h_parts.append(f"ceiling {m['ceiling_min']:.2f}-{m['ceiling_max']:.2f} ft")
+    elif m.get("height") is not None:
+        h_parts.append(f"height {m['height']:.2f} ft")
+    print(f"Heights:    {', '.join(h_parts) if h_parts else 'n/a'}")
+
+    if report.volume_ft3 is not None:
+        print(f"Volume:     {report.volume_ft3:,.1f} ft^3 ({report.volume_note})")
+    else:
+        print(f"Volume:     {report.volume_note}")
+
+    if report.dimension_checks:
+        n_ok = sum(1 for c in report.dimension_checks if c["passed"])
+        n_fail = len(report.dimension_checks) - n_ok
+        summary = f"{n_ok}/{len(report.dimension_checks)} PASSED" if n_fail == 0 else f"{n_fail} FAILED ({n_ok}/{len(report.dimension_checks)} passed)"
+        print(f"Dim checks: {summary}")
+        for c in report.dimension_checks:
+            tag = "OK" if c["passed"] else "FAIL"
+            print(f"  [{tag}] {c['key']}: {c['message']}")
+
+
 def _print_report(report: QAReport) -> None:
     status = "PASS" if report.passed else "FAIL"
     print(f"=== EASE Model QA: {status} ===")
@@ -1052,15 +1521,21 @@ def _print_report(report: QAReport) -> None:
         for e in report.errors:
             print(f"  [ERROR] {e}")
     _print_defects(report.defects)
+    _print_sanity_receipt(report)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate an EASE 5 room model (DXF/DWG) and render a 4-view preview.")
+    parser = argparse.ArgumentParser(description="Validate an EASE 5 room model (DXF/DWG) and render 4-view PNG + interactive HTML previews.")
     parser.add_argument("model", help="Path to .dxf or .dwg room model")
     parser.add_argument("--preview", help="Output path for 4-view preview PNG (default: <model>_preview.png unless --json)")
-    parser.add_argument("--no-preview", action="store_true", help="Skip rendering the preview PNG")
+    parser.add_argument("--no-preview", action="store_true", help="Skip rendering both preview PNG and HTML viewer")
+    parser.add_argument("--html", nargs="?", const="", default=None, help="Output path for interactive 3D HTML viewer (default: <model>_viewer.html unless --json/--no-preview/--no-html)")
+    parser.add_argument("--no-html", action="store_true", help="Skip rendering the interactive HTML viewer")
     parser.add_argument("--outdoor", action="store_true", help="Allow open shell (for outdoor venues/stadiums)")
     parser.add_argument("--diff", metavar="BASELINE", help="Compare against a baseline .dxf or .dwg revision")
+    parser.add_argument("--expect", action="append", default=[], metavar="KEY=VAL[,...]", help="Expected control dimensions in feet (e.g. width=50,depth=78,stage_height=3)")
+    parser.add_argument("--expect-file", metavar="JSON", help="Path to JSON file mapping expected dimension keys to values in feet")
+    parser.add_argument("--expect-tol", type=float, default=0.25, metavar="FT", help="Tolerance in feet for --expect checks (default: 0.25)")
     parser.add_argument("--json", action="store_true", help="Print QA report as JSON")
     args = parser.parse_args(argv)
 
@@ -1071,17 +1546,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not baseline_path.is_file():
             parser.error(f"--diff baseline file not found: {baseline_path}")
 
-    if args.no_preview or (args.json and not args.preview):
-        preview = None
-    elif args.preview:
-        preview = Path(args.preview)
-    else:
-        preview = model_path.with_name(model_path.stem + "_preview.png")
+    if not math.isfinite(args.expect_tol) or args.expect_tol < 0.0:
+        parser.error(f"--expect-tol must be a finite non-negative number (got {args.expect_tol!r}).")
 
-    report = check_model(model_path, outdoor=args.outdoor, preview_path=preview)
+    expected_dims: Dict[str, float] = {}
+    try:
+        if args.expect_file:
+            ef = Path(args.expect_file)
+            if not ef.is_file():
+                parser.error(f"--expect-file not found: {ef}")
+            loaded = json.loads(ef.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                parser.error("--expect-file must contain a JSON object mapping dimension keys to numbers.")
+            expected_dims.update(_normalize_expected_dims(loaded))
+        if args.expect:
+            cli_dims = _parse_expect_spec(args.expect)
+            combined = dict(expected_dims)
+            combined.update(cli_dims)
+            expected_dims = _normalize_expected_dims(combined)
+    except (ValueError, json.JSONDecodeError) as exc:
+        parser.error(str(exc))
+
+    # Flag precedence matrix:
+    # Default: PNG=Yes, HTML=Yes
+    # --no-preview: PNG=No, HTML=No
+    # --no-html: PNG=Yes, HTML=No
+    # --json: PNG=No, HTML=No (unless explicit --preview / --html)
+    if args.no_preview:
+        preview = None
+        html_out = None
+    else:
+        if args.preview:
+            preview = Path(args.preview)
+        elif args.json:
+            preview = None
+        else:
+            preview = model_path.with_name(model_path.stem + "_preview.png")
+
+        if args.no_html:
+            html_out = None
+        elif args.html is not None:
+            html_out = Path(args.html) if args.html else model_path.with_name(model_path.stem + "_viewer.html")
+        elif args.json:
+            html_out = None
+        else:
+            html_out = model_path.with_name(model_path.stem + "_viewer.html")
+
+    report = check_model(
+        model_path,
+        outdoor=args.outdoor,
+        preview_path=preview,
+        html_path=html_out,
+        expected_dims=expected_dims or None,
+        expect_tol_ft=args.expect_tol,
+    )
     diff_result: Optional[Dict[str, Any]] = None
     if baseline_path is not None:
-        baseline_report = check_model(baseline_path, outdoor=args.outdoor, preview_path=None)
+        # Expectations apply to the current revision only, never baseline
+        baseline_report = check_model(baseline_path, outdoor=args.outdoor, preview_path=None, html_path=None)
         diff_result = diff_models(baseline_report, report)
 
     if args.json:
@@ -1108,6 +1630,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "errors": report.errors,
             "warnings": report.warnings,
             "defects": report.defects,
+            "measured_dims_ft": report.measured_dims_ft,
+            "dimension_checks": report.dimension_checks,
         }
         if diff_result is not None:
             payload["diff"] = diff_result
@@ -1118,6 +1642,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _print_diff(diff_result)
         if preview is not None and preview.is_file():
             print(f"Preview:    {preview}")
+        if html_out is not None and html_out.is_file():
+            print(f"HTML view:  {html_out}")
 
     return 0 if report.passed else 1
 
