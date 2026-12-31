@@ -60,7 +60,7 @@ When neither `ODA_CONVERTER_URL` nor `oda_converter_url` is set (the default), z
      --oda-token "replace-with-a-long-random-secret"
    python scripts/setup_config.py --check-oda
    ```
-4. Backend selection: set `ODA_MODE=remote` (fail instead of falling back to local desktop ODA), `ODA_MODE=local` (skip remote), or `ODA_MODE=auto` (default). Setting `ODA_CONVERTER_URL=""` explicitly disables remote ODA even if a URL is saved in `config.json`.
+4. Backend selection: set `ODA_MODE=remote` (fail if no remote URL is configured instead of using local desktop ODA), `ODA_MODE=local` (always skip remote ODA), or `ODA_MODE=auto` (default: use remote ODA whenever configured, or local desktop ODA when no remote URL is configured). Setting `ODA_CONVERTER_URL=""` explicitly disables remote ODA even if a URL is saved in `config.json`.
 
 ## Running Locally in Docker Instead (Zero Cloud)
 
