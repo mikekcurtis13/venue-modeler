@@ -5,7 +5,7 @@ normals) as the single canonical source of truth and exports clean, quad-
 preserving deliverables by **file format** (plus one-word platform presets):
 
 Primary format targets:
-  - ease5 (alias: ease)            R2018 .dxf (+ .dwg via ODA), polyface, inches
+  - ease5 (alias: ease)            R2018 .dxf (+ .dwg via ODA with --dwg), polyface, inches
                                    (AFMG EASE 5 [verified], Danley in EASE 5)
   - dxf-3dface (alias: 3dface)     R2013 quad-preserving 3DFACE .dxf with hidden
                                    internal diagonals (Fulcrum One [verified],

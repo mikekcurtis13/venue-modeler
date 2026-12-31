@@ -299,3 +299,64 @@ def test_oda_token_stdin_project_url_and_local_mode(tmp_path: Path, monkeypatch:
     assert status["remote_url"] is None
 
 
+def test_check_oda_status_http_health_and_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Test check_oda_status against 200, 503, unreachable, ODA_MODE=remote + disabled URL, and invalid mode."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from setup_config import check_oda_status
+
+    state = {"status": 200, "body": b'{"ok":true}'}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(state["status"])
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(state["body"])
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setenv("ODA_CONVERTER_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("ODA_MODE", "auto")
+        ok_res = check_oda_status(start_dir=tmp_path)
+        assert ok_res["ok"] is True
+        assert ok_res["active_backend"] == "remote"
+        assert ok_res["remote_health"] == "ok"
+
+        state["status"] = 503
+        state["body"] = b'{"error":"ODA token unset"}'
+        deg_res = check_oda_status(start_dir=tmp_path)
+        assert deg_res["ok"] is False
+        assert deg_res["remote_health"] == "http_503"
+        assert "ODA token unset" in (deg_res["remote_error"] or "")
+
+        # Unreachable port
+        monkeypatch.setenv("ODA_CONVERTER_URL", "http://127.0.0.1:1")
+        unreach = check_oda_status(timeout_s=1.0, start_dir=tmp_path)
+        assert unreach["ok"] is False
+        assert unreach["remote_health"] == "unreachable"
+
+        # ODA_MODE=remote with ODA_CONVERTER_URL="" explicitly disabled
+        monkeypatch.setenv("ODA_MODE", "remote")
+        monkeypatch.setenv("ODA_CONVERTER_URL", "")
+        rem_disabled = check_oda_status(start_dir=tmp_path)
+        assert rem_disabled["ok"] is False
+        assert rem_disabled["active_backend"] == "none"
+        assert "disabled" in rem_disabled["remote_source"]
+
+        # Invalid ODA_MODE raises ValueError
+        monkeypatch.setenv("ODA_MODE", "bogus")
+        with pytest.raises(ValueError, match="Invalid ODA_MODE"):
+            check_oda_status(start_dir=tmp_path)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
