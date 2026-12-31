@@ -96,4 +96,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[pdf,dev]"
+          python -c "import importlib.util, venue_modeler; from venue_modeler import RoomModel; assert importlib.util.find_spec('check_model') is None, 'top-level site-packages pollution detected'"
+          venue-modeler --version
+          venue-modeler --help
+          venue-modeler setup --show --json
           python -m pytest -v
+        shell: bash

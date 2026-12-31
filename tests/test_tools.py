@@ -144,7 +144,9 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
         "        for tok in ('editable', 'venue_modeler', 'acoustic_venue_model', 'ease_room_model')\n"
         "    )\n"
         "]\n"
-        "sys.modules.pop('ease_cad', None)\n"
+        "for k in list(sys.modules):\n"
+        "    if k == 'ease_cad' or k == 'venue_modeler' or k.startswith('venue_modeler.'):\n"
+        "        sys.modules.pop(k, None)\n"
         "importlib.invalidate_caches()\n"
         "sys.argv = [script_path]\n"
         "runpy.run_path(script_path, run_name='__main__')\n"
@@ -468,5 +470,43 @@ def test_skp_to_dxf_missing_sdk_and_mirrored_group_winding(tmp_path: Path, monke
     p2 = np.array([faces[0].dxf.vtx2.x, faces[0].dxf.vtx2.y, faces[0].dxf.vtx2.z])
     # Because winding was flipped for det < 0, the mirrored triangle preserves +Z normal instead of inverting to -Z
     assert np.cross(p1 - p0, p2 - p0)[2] > 0.0
+
+
+def test_cli_dispatcher_and_no_sys_path_side_effects(tmp_path: Path, capsys):
+    """Unified CLI dispatches subcommands cleanly and scripts avoid import-time sys.path.insert."""
+    import json
+    from cli import main as cli_main
+    from ease_cad import RoomModel
+
+    # Help, version, and unknown command handling
+    assert cli_main(["--help"]) == 0
+    assert "Usage: venue-modeler <command>" in capsys.readouterr().out
+
+    assert cli_main(["--version"]) == 0
+    assert "venue-modeler " in capsys.readouterr().out
+
+    assert cli_main(["no-such-cmd"]) == 2
+    assert "Unknown command" in capsys.readouterr().err
+
+    # Dispatch `setup --show --json` and `check --no-preview`
+    assert cli_main(["setup", "--show", "--json"]) == 0
+    cfg = json.loads(capsys.readouterr().out)
+    assert "units" in cfg and "default_targets" in cfg
+
+    m = RoomModel(units="ft")
+    o = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(o, z=0.0)
+    m.ceiling(o, z=12.0)
+    m.walls_around(o, z_bottom=0.0, z_top=12.0)
+    room_dxf = tmp_path / "cli_dispatch.dxf"
+    m.save_dxf(room_dxf)
+    assert cli_main(["check", "--no-preview", str(room_dxf)]) == 0
+
+    # Verify no script under scripts/ mutates sys.path at import time
+    for py_file in (ROOT / "scripts").glob("*.py"):
+        assert "sys.path.insert" not in py_file.read_text(encoding="utf-8"), (
+            f"{py_file.name} still contains sys.path.insert"
+        )
+
 
 

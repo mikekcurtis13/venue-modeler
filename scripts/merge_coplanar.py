@@ -21,22 +21,32 @@ import numpy as np
 from shapely.geometry import MultiPolygon, Polygon
 from shapely.ops import unary_union
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from ease_cad import (
-    Face,
-    RoomModel,
-    UNIT_TO_INCHES,
-    _clean_ring_3d,
-    _is_convex_ccw_2d,
-    _newell_normal,
-    _plane_basis,
-    _signed_area_2d,
-    convert_dwg_to_temp_dxf,
-    triangulate_polygon_2d,
-)
+if __package__:
+    from .ease_cad import (
+        Face,
+        RoomModel,
+        UNIT_TO_INCHES,
+        _clean_ring_3d,
+        _is_convex_ccw_2d,
+        _newell_normal,
+        _plane_basis,
+        _signed_area_2d,
+        convert_dwg_to_temp_dxf,
+        triangulate_polygon_2d,
+    )
+else:
+    from ease_cad import (
+        Face,
+        RoomModel,
+        UNIT_TO_INCHES,
+        _clean_ring_3d,
+        _is_convex_ccw_2d,
+        _newell_normal,
+        _plane_basis,
+        _signed_area_2d,
+        convert_dwg_to_temp_dxf,
+        triangulate_polygon_2d,
+    )
 
 INSUNITS_TO_UNIT = {
     1: "in",

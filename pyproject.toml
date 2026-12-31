@@ -24,17 +24,9 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[project.scripts]
+venue-modeler = "venue_modeler.cli:main"
+
 [tool.setuptools]
-package-dir = { "" = "scripts" }
-py-modules = [
-    "ease_cad",
-    "check_model",
-    "viewer_html",
-    "export_model",
-    "setup_config",
-    "merge_coplanar",
-    "inspect_cad",
-    "pdf_tools",
-    "skp_to_dxf",
-    "xld",
-]
+package-dir = { "venue_modeler" = "scripts" }
+packages = ["venue_modeler"]

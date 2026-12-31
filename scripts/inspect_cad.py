@@ -28,11 +28,10 @@ from typing import List, Optional, Sequence, Tuple
 
 import ezdxf
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from ease_cad import UNIT_TO_INCHES, convert_dwg_to_temp_dxf
+if __package__:
+    from .ease_cad import UNIT_TO_INCHES, convert_dwg_to_temp_dxf
+else:
+    from ease_cad import UNIT_TO_INCHES, convert_dwg_to_temp_dxf
 
 INSUNITS_MAP = {
     1: ("in", 1.0 / 12.0),
