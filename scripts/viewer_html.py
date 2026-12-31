@@ -489,7 +489,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (m.house_depth !== null && m.house_depth !== undefined) addKV(stats, "House Depth", fmtLen(m.house_depth));
     if (m.stage_depth !== null && m.stage_depth !== undefined) addKV(stats, "Stage Depth", fmtLen(m.stage_depth));
     if (m.stage_height !== null && m.stage_height !== undefined) addKV(stats, "Stage Height", fmtLen(m.stage_height));
-    if (m.ceiling_min !== null && m.ceiling_max !== null && m.ceiling_min !== undefined) {
+    if (m.ceiling_min !== null && m.ceiling_max !== null && m.ceiling_min !== undefined && m.ceiling_max !== undefined) {
       addKV(stats, "Ceiling", fmtLen(m.ceiling_min) + " \u2013 " + fmtLen(m.ceiling_max));
     } else if (m.height !== null && m.height !== undefined) {
       addKV(stats, "Height (Z)", fmtLen(m.height));
@@ -865,20 +865,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     };
   }
 
-  function positionSidePanels() {
-    const topbar = document.getElementById("topbar");
-    const topPx = Math.ceil(topbar.getBoundingClientRect().bottom) + 10;
-    const maxH = "calc(100% - " + (topPx + 58) + "px)";
-    const sb = document.getElementById("sidebar");
-    const qa = document.getElementById("qa-panel");
-    sb.style.top = topPx + "px";
-    sb.style.maxHeight = maxH;
-    qa.style.top = topPx + "px";
-    qa.style.maxHeight = maxH;
-  }
-
   function resize() {
-    positionSidePanels();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.floor(window.innerWidth * dpr);
     const h = Math.floor(window.innerHeight * dpr);
@@ -891,6 +878,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function drawLineBuf(buf, count, color, mvp) {
     if (!buf || count <= 0) return;
+    if (faceLoc.aNorm >= 0 && faceLoc.aNorm !== lineLoc.aPos) {
+      gl.disableVertexAttribArray(faceLoc.aNorm);
+    }
     gl.useProgram(lineProg);
     gl.uniformMatrix4fv(lineLoc.uMVP, false, mvp);
     gl.uniform4fv(lineLoc.uColor, color);
@@ -1016,12 +1006,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       const eyeZ = Math.min(Math.max(stageTop + 5.5, bb.z[0] + 2), bb.z[1] - 1.5);
       const lookDist = Math.max(12, spanY * 0.5);
       cam.yaw = Math.PI;
-      cam.pitch = -0.05;
+      cam.pitch = 0.05;
       cam.dist = lookDist;
       const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
       const sy = Math.sin(cam.yaw), cy = Math.cos(cam.yaw);
       cam.target = [
-        0 - cp * sy * lookDist,
+        cx0 - cp * sy * lookDist,
         eyeY - (-cp * cy) * lookDist,
         eyeZ - sp * lookDist,
       ];
@@ -1039,7 +1029,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       const a = measurePts[0], b = measurePts[1];
       const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
       const d = Math.hypot(dx, dy, dz);
-      out.textContent = "Dist: " + fmtLen(d) + " (" + (d * 0.3048).toFixed(2) + " m)  |  \u0394X " +
+      const secondary = unitMode === "m" ? " (" + d.toFixed(2) + " ft)" : " (" + (d * 0.3048).toFixed(2) + " m)";
+      out.textContent = "Dist: " + fmtLen(d) + secondary + "  |  \u0394X " +
         fmtLen(Math.abs(dx)) + "  \u0394Y " + fmtLen(Math.abs(dy)) + "  \u0394Z " + fmtLen(Math.abs(dz));
     }
   }
@@ -1339,7 +1330,24 @@ def _create_single_file_server(
                 self.wfile.write(body)
                 return
 
-            data = target.read_bytes()
+            try:
+                data = target.read_bytes()
+            except FileNotFoundError:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                body = b"Viewer file no longer exists"
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            except OSError as exc:
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                body = f"Failed to read viewer file: {exc}".encode("utf-8", errors="replace")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1417,7 +1425,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Loopback port to bind on 127.0.0.1 (default: 0 = ephemeral free port)",
     )
     args = parser.parse_args(argv)
-    serve_viewer_html(args.serve, host="127.0.0.1", port=args.port)
+    try:
+        serve_viewer_html(args.serve, host="127.0.0.1", port=args.port)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        import sys
+
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -27,11 +27,6 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 import ezdxf
-import matplotlib
-
-matplotlib.use("Agg")
-from matplotlib.collections import LineCollection
-import matplotlib.pyplot as plt
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -137,10 +132,10 @@ def _extract_2d_segments(
     return segs
 
 
-def cmd_survey(path: Path, explode_blocks: bool) -> int:
+def cmd_survey(path: Path, explode_blocks: bool, units: Optional[str] = None) -> int:
     doc, tmp = _open_cad(path)
     try:
-        unit_name, scale_ft = _scale_to_feet(doc, None)
+        unit_name, scale_ft = _scale_to_feet(doc, units)
         ents = list(_iter_entities(doc.modelspace(), explode_blocks=explode_blocks))
         type_counts = Counter(e.dxftype() for e in ents)
         layer_counts = Counter(e.dxf.layer for e in ents)
@@ -173,6 +168,12 @@ def cmd_plot(
     explode_blocks: bool,
     units: Optional[str],
 ) -> int:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib.collections import LineCollection
+    import matplotlib.pyplot as plt
+
     doc, tmp = _open_cad(path)
     try:
         _, scale_ft = _scale_to_feet(doc, units)
@@ -238,10 +239,14 @@ def _format_dimension_text(ent, scale_ft: float) -> str:
 
 
 def cmd_text(path: Path, pattern: Optional[str], explode_blocks: bool, units: Optional[str]) -> int:
+    try:
+        rx = re.compile(pattern, re.IGNORECASE) if pattern else None
+    except re.error as exc:
+        raise SystemExit(f"Invalid --pattern regex '{pattern}': {exc}") from exc
+
     doc, tmp = _open_cad(path)
     try:
         _, scale_ft = _scale_to_feet(doc, units)
-        rx = re.compile(pattern, re.IGNORECASE) if pattern else None
         ents = _iter_entities(doc.modelspace(), explode_blocks=explode_blocks)
         found = 0
         for ent in ents:
@@ -250,7 +255,7 @@ def cmd_text(path: Path, pattern: Optional[str], explode_blocks: bool, units: Op
             pos = (0.0, 0.0)
             if t == "TEXT":
                 text_val = ent.dxf.text
-                ins = ent.dxf.insert
+                ins = ent.ocs().to_wcs(ent.dxf.insert)
                 pos = (ins.x * scale_ft, ins.y * scale_ft)
             elif t == "MTEXT":
                 text_val = ent.plain_text()
@@ -284,6 +289,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_surv = sub.add_parser("survey", help="Summarize layers, units, entity types, and extents")
     p_surv.add_argument("file", help="Input DXF or DWG file")
     p_surv.add_argument("--explode-blocks", action="store_true", help="Explode INSERT blocks (e.g. Revit views)")
+    p_surv.add_argument("--units", choices=["in", "ft", "m", "cm", "mm"], help="Override file units")
 
     p_plot = sub.add_parser("plot", help="Render 2D plan plot with coordinate grid in feet")
     p_plot.add_argument("file", help="Input DXF or DWG file")
@@ -307,7 +313,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     path = Path(args.file)
     if args.cmd == "survey":
-        return cmd_survey(path, args.explode_blocks)
+        return cmd_survey(path, args.explode_blocks, args.units)
     if args.cmd == "plot":
         return cmd_plot(path, Path(args.output), args.layers, args.explode_blocks, args.units)
     if args.cmd == "walls":

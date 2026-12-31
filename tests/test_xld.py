@@ -278,3 +278,40 @@ def test_structural_occlusion_blocks_audience_hit(tmp_path: Path):
     sp = Speaker("BLOCKED_1", "Box-10", 0.0, 0.0, 10.0 * 0.3048, ver_deg=ver, hor_deg=hor)
     rows = analyze_speakers([sp], model_path=room_dxf)
     assert rows[0]["audience_hit"] == "OCCLUDED (SOFFIT)"
+
+
+def test_xld_roundtrip_phase_watts_and_input_validation(tmp_path: Path):
+    """read --csv -> write must preserve phase=180 and watts, and invalid inputs must raise cleanly."""
+    from xld import main as xld_main, read_speakers_csv, read_xld, validate_speakers
+
+    sp = Speaker("SUB_L", "SUB-18", -2.0, 0.0, 0.5, ver_deg=0.0, hor_deg=0.0, phase=180, watts=125.5)
+    xld1 = write_xld([sp], tmp_path / "in.xld")
+    csv_sched = tmp_path / "sched.csv"
+    assert xld_main(["read", str(xld1), "--csv", str(csv_sched)]) == 0
+    xld2 = tmp_path / "out.xld"
+    assert xld_main(["write", str(csv_sched), str(xld2)]) == 0
+    roundtripped = read_xld(xld2)
+    assert len(roundtripped) == 1
+    assert roundtripped[0].phase == 180
+    assert abs(roundtripped[0].watts - 125.5) < 1e-2
+
+    # Reject newlines, NaN, and invalid phase
+    with pytest.raises(ValueError, match="newline"):
+        validate_speakers([Speaker("BAD\nNAME", "Box-10", 0, 0, 1)])
+    with pytest.raises(ValueError, match="finite"):
+        validate_speakers([Speaker("NAN_BOX", "Box-10", float("nan"), 0, 1)])
+    with pytest.raises(ValueError, match="phase"):
+        validate_speakers([Speaker("BAD_PHASE", "Box-10", 0, 0, 1, phase=90)])
+
+    # Partial aim_x / aim_y without aim_z must fail loudly
+    partial_csv = tmp_path / "partial.csv"
+    partial_csv.write_text("label,speaker,x,y,z,aim_x,aim_y,aim_z\nL1,Box-10,0,0,10,0,-20,\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="partial aiming"):
+        read_speakers_csv(partial_csv)
+
+    # Malformed Position line raises ValueError instead of IndexError
+    bad_xld = tmp_path / "bad.xld"
+    bad_xld.write_text('"Label","S1"\n"Position",1.0,2.0\n"Speaker","Box-10"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Position"):
+        read_xld(bad_xld)
+

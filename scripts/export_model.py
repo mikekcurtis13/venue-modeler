@@ -1764,7 +1764,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for fp in files:
                 print(f"  - {fp}")
             print(f"  Import note: {spec.import_note}")
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

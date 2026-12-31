@@ -254,6 +254,8 @@ def _write_contact_sheets(
         raise SystemExit("Pillow is required for --contact-sheet (installed with matplotlib).") from exc
 
     pymupdf = _require_pymupdf()
+    if int(tile_dpi) <= 0:
+        raise SystemExit("--tile-dpi must be positive.")
     cols = max(1, int(cols))
     max_per_sheet = max(1, int(max_per_sheet))
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -365,8 +367,13 @@ def cmd_render(
     crop_str: Optional[str] = None,
     crop_norm_str: Optional[str] = None,
 ) -> int:
-    if scale_in_per_ft <= 0 or grid_step_ft <= 0:
-        raise SystemExit("--scale-in-per-ft and --grid-ft must be positive.")
+    if (
+        not math.isfinite(scale_in_per_ft)
+        or scale_in_per_ft <= 0
+        or not math.isfinite(grid_step_ft)
+        or grid_step_ft <= 0
+    ):
+        raise SystemExit("--scale-in-per-ft and --grid-ft must be finite positive numbers.")
     if dpi <= 0:
         raise SystemExit("--dpi must be positive.")
     if crop_str is not None and crop_norm_str is not None:
@@ -398,17 +405,18 @@ def cmd_render(
         elif crop_norm is not None:
             clip = _norm_rect_to_clip(page_rect, crop_norm)
 
-        # Memory guard: pre-cap DPI for uncropped full-page renders exceeding 6000 px.
+        # Memory guard: pre-cap DPI for both full-page and cropped renders exceeding 6000 px.
         max_plot_px = 6000
         eff_dpi = float(dpi)
-        if clip is None:
-            est_long_px = max(float(page_rect.width), float(page_rect.height)) / 72.0 * eff_dpi
-            if est_long_px > max_plot_px:
-                eff_dpi = max(36.0, eff_dpi * (max_plot_px / est_long_px))
-                print(
-                    f"NOTE: Capping full-page render DPI {dpi} -> {eff_dpi:.1f} to stay within {max_plot_px} px.",
-                    file=sys.stderr,
-                )
+        target_rect = clip if clip is not None else page_rect
+        est_long_px = max(float(target_rect.width), float(target_rect.height)) / 72.0 * eff_dpi
+        if est_long_px > max_plot_px:
+            eff_dpi = max(36.0, eff_dpi * (max_plot_px / est_long_px))
+            kind = "cropped" if clip is not None else "full-page"
+            print(
+                f"NOTE: Capping {kind} render DPI {dpi} -> {eff_dpi:.1f} to stay within {max_plot_px} px.",
+                file=sys.stderr,
+            )
 
         pix = page.get_pixmap(dpi=int(round(eff_dpi)), clip=clip, colorspace=pymupdf.csRGB, alpha=False)
         img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
@@ -450,8 +458,10 @@ def cmd_vectors(
     scale_in_per_ft: float,
     min_len_ft: float,
 ) -> int:
-    if scale_in_per_ft <= 0:
-        raise SystemExit("--scale-in-per-ft must be positive.")
+    if not math.isfinite(scale_in_per_ft) or scale_in_per_ft <= 0:
+        raise SystemExit("--scale-in-per-ft must be a finite positive number.")
+    if not math.isfinite(min_len_ft) or min_len_ft < 0:
+        raise SystemExit("--min-len-ft must be a finite non-negative number.")
 
     pymupdf = _require_pymupdf()
     with pymupdf.open(str(pdf_path)) as doc:
@@ -500,8 +510,8 @@ def extract_page_text(
     pattern: Optional[str] = None,
 ) -> List[Tuple[float, float, str]]:
     """Extract normalized text lines with displayed-sheet bottom-left (x_ft, y_ft)."""
-    if scale_in_per_ft <= 0:
-        raise ValueError("--scale-in-per-ft must be positive.")
+    if not math.isfinite(scale_in_per_ft) or scale_in_per_ft <= 0:
+        raise ValueError("--scale-in-per-ft must be a finite positive number.")
 
     try:
         rx = re.compile(pattern, re.IGNORECASE) if pattern else None
@@ -573,10 +583,17 @@ def cmd_calibrate(
     skew_deg: Optional[float] = None,
     span_ft: float = 100.0,
 ) -> int:
+    if not math.isfinite(span_ft) or span_ft <= 0:
+        raise SystemExit("--span-ft must be a finite positive number.")
+    if nominal_in_per_ft is not None and (not math.isfinite(nominal_in_per_ft) or nominal_in_per_ft <= 0):
+        raise SystemExit("--nominal-in-per-ft must be a finite positive number.")
+    if skew_deg is not None and (not math.isfinite(skew_deg) or abs(skew_deg) >= 89.0):
+        raise SystemExit("--skew-deg must be a finite angle strictly between -89 and 89 degrees.")
+
     dual_any = any(v is not None for v in (x_pts, x_ft, y_pts, y_ft))
     if dual_any:
-        if any(v is None or v <= 0 for v in (x_pts, x_ft, y_pts, y_ft)):
-            raise SystemExit("Dual-axis mode requires positive --x-pts, --x-ft, --y-pts, and --y-ft.")
+        if any(v is None or not math.isfinite(float(v)) or float(v) <= 0 for v in (x_pts, x_ft, y_pts, y_ft)):
+            raise SystemExit("Dual-axis mode requires finite positive --x-pts, --x-ft, --y-pts, and --y-ft.")
         px = float(x_pts) / float(x_ft)
         py = float(y_pts) / float(y_ft)
         ix = px / 72.0
@@ -587,7 +604,7 @@ def cmd_calibrate(
         span_err_ft = span_ft * (disagree_pct / 100.0)
         print(f"X axis: {px:.4f} pt/ft | {ix:.6f} in/ft (nearest {nx_label}, {nx_pct:+.2f}%)")
         print(f"Y axis: {py:.4f} pt/ft | {iy:.6f} in/ft (nearest {ny_label}, {ny_pct:+.2f}%)")
-        if nominal_in_per_ft is not None and nominal_in_per_ft > 0:
+        if nominal_in_per_ft is not None:
             sx_pct = (ix / nominal_in_per_ft - 1.0) * 100.0
             sy_pct = (iy / nominal_in_per_ft - 1.0) * 100.0
             print(f"Vs nominal {nominal_in_per_ft:.4f} in/ft: X {sx_pct:+.2f}%, Y {sy_pct:+.2f}%")
@@ -608,8 +625,15 @@ def cmd_calibrate(
             print("WARN: X/Y scales disagree by >0.5% — apply separate X/Y scale factors on large spans.")
         return 0
 
-    if known_ft is None or pdf_pts is None or known_ft <= 0 or pdf_pts <= 0:
-        raise SystemExit("Pass positive --pdf-pts and --known-ft (or --x-pts/--x-ft/--y-pts/--y-ft).")
+    if (
+        known_ft is None
+        or pdf_pts is None
+        or not math.isfinite(float(known_ft))
+        or not math.isfinite(float(pdf_pts))
+        or float(known_ft) <= 0
+        or float(pdf_pts) <= 0
+    ):
+        raise SystemExit("Pass finite positive --pdf-pts and --known-ft (or --x-pts/--x-ft/--y-pts/--y-ft).")
     pts_per_ft = pdf_pts / known_ft
     in_per_ft = pts_per_ft / 72.0
     near_label, near_pct = _nearest_arch_scale(in_per_ft)
