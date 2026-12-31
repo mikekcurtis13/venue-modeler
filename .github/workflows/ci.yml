@@ -12,31 +12,38 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.os }} / py${{ matrix.python-version }}${{ matrix.pymupdf && '' || ' (no pymupdf)' }}
+    name: ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            python-version: "3.9"
-            pymupdf: false
-          - os: ubuntu-latest
+          - label: ubuntu-latest / py3.10
+            os: ubuntu-latest
             python-version: "3.10"
             pymupdf: true
-          - os: ubuntu-latest
+          - label: ubuntu-latest / py3.11
+            os: ubuntu-latest
             python-version: "3.11"
             pymupdf: true
-          - os: ubuntu-latest
+          - label: ubuntu-latest / py3.12
+            os: ubuntu-latest
             python-version: "3.12"
             pymupdf: true
-          - os: ubuntu-latest
+          - label: ubuntu-latest / py3.12 (no pymupdf)
+            os: ubuntu-latest
             python-version: "3.12"
             pymupdf: false
-          - os: macos-latest
+          - label: ubuntu-latest / py3.13
+            os: ubuntu-latest
+            python-version: "3.13"
+            pymupdf: true
+          - label: macos-latest / py3.12
+            os: macos-latest
             python-version: "3.12"
             pymupdf: true
-          - os: windows-latest
+          - label: windows-latest / py3.12
+            os: windows-latest
             python-version: "3.12"
             pymupdf: true
 
