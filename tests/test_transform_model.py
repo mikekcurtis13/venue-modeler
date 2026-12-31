@@ -50,16 +50,16 @@ def test_origin_translate_and_presets_preserve_topology_and_qa(tmp_path: Path):
     rep_s = check_model(shifted)
     assert rep_s.passed, rep_s.errors
     assert rep_s.face_count == base_rep.face_count
-    assert abs(rep_s.volume_ft3 - base_rep.volume_ft3) < 1.0
     assert abs(rep_s.bbox_ft["x"][0] - (base_rep.bbox_ft["x"][0] + 10.0)) < 1e-3
     assert abs(rep_s.bbox_ft["y"][0] - (base_rep.bbox_ft["y"][0] + 25.0)) < 1e-3
     assert abs(rep_s.bbox_ft["z"][0] - (base_rep.bbox_ft["z"][0] + 5.0)) < 1e-3
 
-    # 2. --origin-preset downstage-center restores canonical origin exactly!
+    # 2. --origin-preset downstage-center restores canonical origin and signed volume exactly!
     restored = tmp_path / "restored.dxf"
     transform_model(shifted, restored, origin_preset="downstage-center")
     rep_r = check_model(restored)
     assert rep_r.passed, rep_r.errors
+    assert abs(rep_r.volume_ft3 - base_rep.volume_ft3) < 1.0
     for axis in ("x", "y", "z"):
         assert abs(rep_r.bbox_ft[axis][0] - base_rep.bbox_ft[axis][0]) < 1e-3
         assert abs(rep_r.bbox_ft[axis][1] - base_rep.bbox_ft[axis][1]) < 1e-3

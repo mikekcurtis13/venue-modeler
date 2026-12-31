@@ -343,7 +343,10 @@ def transform_model(
                             ]
                             rev = _reverse_face_record(raw)
                             for idx_slot, attr in enumerate(("vtx0", "vtx1", "vtx2", "vtx3")):
-                                v.dxf.set(attr, rev[idx_slot] if idx_slot < len(rev) else 0)
+                                if idx_slot < len(rev):
+                                    v.dxf.set(attr, rev[idx_slot])
+                                else:
+                                    v.dxf.discard(attr)
                     elif v.is_poly_face_mesh_vertex:
                         loc = v.dxf.location
                         p_in = np.array([loc.x, loc.y, loc.z], dtype=float) * scale_to_in
@@ -362,7 +365,7 @@ def transform_model(
                 if reverse_winding:
                     is_tri = np.allclose(pts_new[2], pts_new[3], atol=1e-9)
                     m = 3 if is_tri else 4
-                    old_flags = int(ent.dxf.get("invisible_edge", 0))
+                    old_flags = int(ent.dxf.get("invisible", 0))
                     # In 3DFACE, bit j (1<<j) marks edge j -> (j+1)%m as invisible
                     new_flags = 0
                     for i in range(m):
@@ -373,7 +376,7 @@ def transform_model(
                     if is_tri:
                         rev_pts.append(rev_pts[2])
                     ent.dxf.vtx0, ent.dxf.vtx1, ent.dxf.vtx2, ent.dxf.vtx3 = rev_pts
-                    ent.dxf.invisible_edge = new_flags
+                    ent.dxf.invisible = new_flags
                 else:
                     ent.dxf.vtx0, ent.dxf.vtx1, ent.dxf.vtx2, ent.dxf.vtx3 = pts_new
 
