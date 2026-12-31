@@ -210,7 +210,7 @@ def cmd_walls(path: Path, layers: Optional[str], explode_blocks: bool, units: Op
         lfilter = {s.strip().upper() for s in layers.split(",") if s.strip()} if layers else None
         ents = _iter_entities(doc.modelspace(), explode_blocks=explode_blocks)
         segs = _extract_2d_segments(ents, scale_ft, layer_filter=lfilter)
-        writer = csv.writer(sys.stdout)
+        writer = csv.writer(sys.stdout, lineterminator="\n")
         writer.writerow(["layer", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "length_ft"])
         for lyr, a, b in segs:
             length = math.hypot(b[0] - a[0], b[1] - a[1])

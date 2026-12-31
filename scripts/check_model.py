@@ -1524,17 +1524,17 @@ def _print_diff(diff: Dict[str, Any]) -> None:
     if diff["bbox_deltas_ft"] is not None:
         bd = diff["bbox_deltas_ft"]
         print(
-            f"Extents Δ:  X [{bd['x_min']:+.2f}, {bd['x_max']:+.2f}] ft | "
+            f"Extents delta: X [{bd['x_min']:+.2f}, {bd['x_max']:+.2f}] ft | "
             f"Y [{bd['y_min']:+.2f}, {bd['y_max']:+.2f}] ft | "
             f"Z [{bd['z_min']:+.2f}, {bd['z_max']:+.2f}] ft"
         )
     else:
-        print("Extents Δ:  suppressed (empty model or invalid units)")
+        print("Extents delta: suppressed (empty model or invalid units)")
     if diff["volume_delta_ft3"] is not None:
         pct = f" ({diff['volume_delta_pct']:+.2f}%)" if diff["volume_delta_pct"] is not None else ""
-        print(f"Volume Δ:   {diff['volume_delta_ft3']:+,.1f} ft^3{pct}")
+        print(f"Volume delta:  {diff['volume_delta_ft3']:+,.1f} ft^3{pct}")
     else:
-        print(f"Volume Δ:   {diff['volume_diff_note']}")
+        print(f"Volume delta:  {diff['volume_diff_note']}")
     area_deltas = diff.get("layer_area_deltas_ft2") or {}
     bbox_deltas = diff.get("layer_bbox_deltas_ft") or {}
     geom_changed = set(diff.get("changed_geometry_layers") or [])
@@ -1558,7 +1558,7 @@ def _print_diff(diff: Dict[str, Any]) -> None:
         bb = bbox_deltas.get(lyr)
         if bb and any(abs(v) > 0.02 for v in bb.values()):
             print(
-                f"      bbox Δ: X [{bb['x_min']:+.2f}, {bb['x_max']:+.2f}] "
+                f"      bbox delta: X [{bb['x_min']:+.2f}, {bb['x_max']:+.2f}] "
                 f"Y [{bb['y_min']:+.2f}, {bb['y_max']:+.2f}] "
                 f"Z [{bb['z_min']:+.2f}, {bb['z_max']:+.2f}] ft"
             )
