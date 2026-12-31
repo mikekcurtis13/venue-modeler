@@ -19,6 +19,7 @@ _COMMANDS: Dict[str, Tuple[str, str]] = {
     "view": ("viewer_html", "Serve a generated _viewer.html file locally on 127.0.0.1"),
     "inspect": ("inspect_cad", "Survey, plot, extract walls, or extract text/dimensions from client CAD"),
     "merge": ("merge_coplanar", "Collapse triangle-soup 3DFACE/MESH CAD exports into clean polyfaces"),
+    "transform": ("transform_model", "Losslessly shift origin, rotate, mirror/flip a model (+ optional .xld sync)"),
     "pdf": ("pdf_tools", "Index, render, crop, calibrate, or extract vectors/text from PDF sets"),
     "skp": ("skp_to_dxf", "Convert SketchUp (.skp) or Wavefront (.obj) meshes to raw DXF"),
     "xld": ("xld", "Write, read, validate, or calibrate AFMG .xld loudspeaker files"),
