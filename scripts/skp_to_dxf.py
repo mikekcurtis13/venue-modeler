@@ -26,11 +26,10 @@ from typing import List, Optional, Sequence, Tuple
 import ezdxf
 import numpy as np
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from ease_cad import _newell_normal, _plane_basis, _signed_area_2d, triangulate_polygon_2d
+if __package__:
+    from .ease_cad import _newell_normal, _plane_basis, _signed_area_2d, triangulate_polygon_2d
+else:
+    from ease_cad import _newell_normal, _plane_basis, _signed_area_2d, triangulate_polygon_2d
 
 
 def find_sketchup_api() -> Optional[Path]:

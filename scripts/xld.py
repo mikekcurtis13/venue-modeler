@@ -522,12 +522,13 @@ def _point_inside_shell(pt_in: np.ndarray, structural_faces) -> bool:
 
 
 def _load_room_faces(model_path: Union[str, Path]):
-    SCRIPT_DIR = Path(__file__).resolve().parent
-    if str(SCRIPT_DIR) not in sys.path:
-        sys.path.insert(0, str(SCRIPT_DIR))
     import ezdxf
-    from check_model import _extract_polyface
-    from ease_cad import convert_dwg_to_temp_dxf
+    if __package__:
+        from .check_model import _extract_polyface
+        from .ease_cad import convert_dwg_to_temp_dxf
+    else:
+        from check_model import _extract_polyface
+        from ease_cad import convert_dwg_to_temp_dxf
 
     src = Path(model_path)
     tmp_ctx = None

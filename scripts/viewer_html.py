@@ -78,7 +78,10 @@ def _sanitize_defect_edges(edges: Sequence[Dict[str, Any]]) -> List[List[float]]
 
 def _layer_color_lookup(layer: str) -> str:
     # Local import to avoid circular module dependency
-    from check_model import layer_color
+    if __package__:
+        from .check_model import layer_color
+    else:
+        from check_model import layer_color
 
     return layer_color(layer)
 
@@ -1269,7 +1272,10 @@ def render_html_viewer(
     out.parent.mkdir(parents=True, exist_ok=True)
     if default_units is None:
         try:
-            from setup_config import load_config
+            if __package__:
+                from .setup_config import load_config
+            else:
+                from setup_config import load_config
 
             eff_units = load_config(start_dir=out.parent)["units"]
         except Exception:

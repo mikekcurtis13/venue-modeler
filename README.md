@@ -38,12 +38,11 @@ This repository follows the open **Agent Skills** format (`SKILL.md` at the repo
 # Clone into your agent's skills directory (example: Claude Code global skills)
 git clone https://github.com/mikekcurtis13/venue-modeler.git ~/.claude/skills/venue-modeler
 
-# Or install Python dependencies in a virtual environment
-cd venue-modeler
+# Install the Python package & `venue-modeler` CLI into a virtual environment
+cd ~/.claude/skills/venue-modeler
 python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-pip install pymupdf          # Optional: for scripts/pdf_tools.py
+pip install -e ".[pdf]"     # Omit [pdf] if you don't need PyMuPDF / pdf_tools.py
 ```
 
 ### Optional: ODA File Converter (Local or Self-Hosted Headless Linux / Railway)
@@ -54,7 +53,7 @@ pip install pymupdf          # Optional: for scripts/pdf_tools.py
 export ODA_FILE_CONVERTER="/path/to/ODAFileConverter"
 ```
 
-If desktop ODA pops up GUI windows during background runs on macOS, you can deploy the ready-to-use [`deploy/oda-railway/`](deploy/oda-railway/) container on **your own private** Docker or Railway instance and save the endpoint once with `python scripts/setup_config.py --oda-url <url> --oda-token <token>` (or via `ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN` env vars) — see [`references/self-host-oda.md`](references/self-host-oda.md). By default, zero network requests are ever made.
+If desktop ODA pops up GUI windows during background runs on macOS, you can deploy the ready-to-use [`deploy/oda-railway/`](deploy/oda-railway/) container on **your own private** Docker or Railway instance and save the endpoint once with `venue-modeler setup --oda-url <url> --oda-token <token>` (or via `ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN` env vars) — see [`references/self-host-oda.md`](references/self-host-oda.md). By default, zero network requests are ever made.
 
 ---
 
@@ -64,7 +63,8 @@ Run the included example (a gabled room with a stage, flush glass inset, and aud
 
 ```bash
 python examples/build_example_room.py
-python scripts/check_model.py examples/output/example_gabled_room.dxf
+venue-modeler check examples/output/example_gabled_room.dxf
+# Or without package install: python scripts/check_model.py examples/output/example_gabled_room.dxf
 ```
 
 ### First-Run Setup (Default Units & Targets)
@@ -72,11 +72,11 @@ python scripts/check_model.py examples/output/example_gabled_room.dxf
 Set your preferred working/display/export units (`ft` or `m`) and default export targets once:
 
 ```bash
-python scripts/setup_config.py --units ft --targets ease5,fulcrum,jbl
+venue-modeler setup --units ft --targets ease5,fulcrum,jbl
 # Metric example:
-python scripts/setup_config.py --units m --targets ease5,universal
+venue-modeler setup --units m --targets ease5,universal
 # Optional per-project override (.venue-modeler.json):
-python scripts/setup_config.py --project --units m
+venue-modeler setup --project --units m
 ```
 
 Explicit `--units` / `--targets` flags always override saved defaults, and canonical **EASE 5** models always stay in **inches** (`$INSUNITS = 1`).
