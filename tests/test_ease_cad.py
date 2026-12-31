@@ -319,3 +319,53 @@ def test_wall_with_bands_and_gable_ceiling(tmp_path: Path):
     assert rep.open_edges == 0
     assert rep.flipped_edges == 0
     assert rep.overlapping_faces == 0
+
+
+def test_welded_triangle_t_junction_ensure_planar_false_and_dotted_save(tmp_path: Path):
+    """Welded triangle with collinear midpoint must not emit a degenerate 4-vertex polyface."""
+    import ezdxf
+    from check_model import _extract_polyface, check_model
+    from export_model import export_for_target
+
+    m = RoomModel(units="ft")
+    # Triangular gable face resting on two side-by-side lower wall panels -> midpoint (0, 0, 10) welds onto base
+    m.face([(-10, 0, 10), (10, 0, 10), (0, 0, 16)], layer="WALLS", normal=(0, -1, 0))
+    m.face([(-10, 0, 0), (0, 0, 0), (0, 0, 10), (-10, 0, 10)], layer="WALLS", normal=(0, -1, 0))
+    m.face([(0, 0, 0), (10, 0, 0), (10, 0, 10), (0, 0, 10)], layer="WALLS", normal=(0, -1, 0))
+
+    dxf_path = tmp_path / "welded_tri.dxf"
+    m.save_dxf(dxf_path, weld=True)
+
+    rep = check_model(dxf_path, outdoor=True)
+    assert rep.passed, rep.errors
+    assert rep.face_count == 3
+
+    # Export must also succeed without crashing on degenerate zero-area triangles
+    files, _ = export_for_target(dxf_path, "fulcrum", out_dir=tmp_path / "exp")
+    assert files[0].is_file()
+
+    # ensure_planar=False must survive through to_dxf() / save_dxf()
+    m_np = RoomModel(units="ft")
+    m_np.face([(0, 0, 0), (10, 0, 0), (10, 10, 0.25), (0, 10, 0)], layer="FLOOR", ensure_planar=False)
+    np_out = tmp_path / "nonplanar.dxf"
+    m_np.save_dxf(np_out)
+    assert np_out.is_file()
+
+    # Extensionless path containing dots must not truncate at the dot
+    dxf_dotted, _ = m_np.save(tmp_path / "St. Marys R1")
+    assert dxf_dotted.name == "St. Marys R1.dxf"
+    assert dxf_dotted.is_file()
+
+    # Repeated 4th vertex in polyface record ([1, 2, 3, 3]) must extract cleanly in strict mode
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 1
+    pf = doc.modelspace().add_polyface(dxfattribs={"layer": "WALLS"})
+    vflags = ezdxf.const.VTX_3D_POLYFACE_MESH_VERTEX | ezdxf.const.VTX_3D_POLYGON_MESH_VERTEX
+    for pt in [(0, 0, 0), (120, 0, 0), (60, 0, 120)]:
+        pf.append_vertex(pt, dxfattribs={"layer": "WALLS", "flags": vflags})
+    pf.append_vertex((0, 0, 0), dxfattribs={"layer": "WALLS", "vtx0": 1, "vtx1": 2, "vtx2": 3, "vtx3": 3})
+    pf.vertices[-1].dxf.flags = ezdxf.const.VTX_3D_POLYFACE_MESH_VERTEX
+    ef = _extract_polyface(pf, strict=True)
+    assert ef is not None
+    assert len(ef.triangles) == 1
+
