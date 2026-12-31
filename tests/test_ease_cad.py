@@ -225,6 +225,16 @@ def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch
         finally:
             tmp_ctx.cleanup()
 
+        # Non-ASCII filename must be sanitized to ASCII in X-Filename header (no UnicodeEncodeError)
+        unicode_src = tmp_path / "St. Mary\u2019s Hall.dxf"
+        unicode_src.write_bytes(b"RAW_DXF")
+        dwg_uni = convert_dxf_to_dwg(unicode_src, tmp_path / "uni.dwg")
+        assert dwg_uni.read_bytes() == valid_dwg
+
+        # Oversized remote response must be rejected cleanly
+        with pytest.raises(RuntimeError, match="exceeded maximum allowed size"):
+            _convert_via_remote_oda(src, "dwg", max_response_bytes=4)
+
         # Reject invalid HTML 200 payload (proxy/login page)
         seen["mode"] = "html"
         with pytest.raises(RuntimeError, match="invalid DWG payload"):

@@ -270,3 +270,32 @@ def test_oda_url_validation_and_token_cleared_on_origin_change(
     info = json.loads(capsys.readouterr().out)
     assert "active_backend" in info and "oda_mode" in info and info["remote_url"] is None
 
+
+def test_oda_token_stdin_project_url_and_local_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    """Test --oda-token-stdin, project-local oda_converter_url consistency, and ODA_MODE=local."""
+    import io
+    from ease_cad import _read_oda_config_fallback
+    from setup_config import check_oda_status
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("stdin-secret-token\n"))
+    assert setup_main(["--oda-url", "https://global.example.test", "--oda-token-stdin", "--json"]) == 0
+    saved = json.loads(capsys.readouterr().out)
+    assert saved["oda_converter_token_set"] is True
+    assert saved["oda_converter_token"] == "***"
+
+    # Project-local oda_converter_url with different origin is picked up by BOTH check_oda_status and ease_cad,
+    # while hiding the global token for the different origin.
+    save_config(project=True, oda_url="https://project.example.test")
+    ec_url, ec_tok = _read_oda_config_fallback(start_dir=tmp_path)
+    assert ec_url == "https://project.example.test"
+    assert ec_tok == ""
+
+    # ODA_MODE=local skips remote URL validation even if ODA_CONVERTER_URL is invalid
+    monkeypatch.setenv("ODA_MODE", "local")
+    monkeypatch.setenv("ODA_CONVERTER_URL", "http://insecure.example.test")
+    status = check_oda_status(start_dir=tmp_path)
+    assert status["oda_mode"] == "local"
+    assert status["remote_url"] is None
+
+

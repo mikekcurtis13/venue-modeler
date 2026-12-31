@@ -1367,10 +1367,10 @@ def _create_single_file_server(
             allowed_origins = {f"http://127.0.0.1:{actual_port}", f"http://localhost:{actual_port}"}
             req_host = (self.headers.get("Host") or "").strip().lower()
             req_origin = (self.headers.get("Origin") or "").strip().lower()
-            if req_host and req_host not in allowed_hosts:
+            if req_host not in allowed_hosts:
                 self._send_json(403, {"ok": False, "error": "forbidden host"})
                 return
-            if req_origin and req_origin not in allowed_origins:
+            if req_origin not in allowed_origins:
                 self._send_json(403, {"ok": False, "error": "forbidden origin"})
                 return
 
