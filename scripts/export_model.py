@@ -53,21 +53,30 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import ezdxf
 import numpy as np
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from check_model import ExtractedFace, extract_model_faces, layer_color
-from setup_config import load_config
-from ease_cad import (
-    ODANotFoundError,
-    _is_convex_ccw_2d,
-    _layer_aci,
-    _plane_basis,
-    _signed_area_2d,
-    convert_dxf_to_dwg,
-    triangulate_polygon_2d,
-)
+if __package__:
+    from .check_model import ExtractedFace, extract_model_faces, layer_color
+    from .setup_config import load_config
+    from .ease_cad import (
+        ODANotFoundError,
+        _is_convex_ccw_2d,
+        _layer_aci,
+        _plane_basis,
+        _signed_area_2d,
+        convert_dxf_to_dwg,
+        triangulate_polygon_2d,
+    )
+else:
+    from check_model import ExtractedFace, extract_model_faces, layer_color
+    from setup_config import load_config
+    from ease_cad import (
+        ODANotFoundError,
+        _is_convex_ccw_2d,
+        _layer_aci,
+        _plane_basis,
+        _signed_area_2d,
+        convert_dxf_to_dwg,
+        triangulate_polygon_2d,
+    )
 
 UNIT_SCALE_FROM_IN = {
     "in": 1.0,

@@ -35,18 +35,24 @@ import numpy as np
 from shapely.geometry import LineString, Polygon
 from shapely.ops import unary_union
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from ease_cad import (
-    _is_convex_ccw_2d,
-    _newell_normal,
-    _plane_basis,
-    _signed_area_2d,
-    convert_dwg_to_temp_dxf,
-    triangulate_polygon_2d,
-)
+if __package__:
+    from .ease_cad import (
+        _is_convex_ccw_2d,
+        _newell_normal,
+        _plane_basis,
+        _signed_area_2d,
+        convert_dwg_to_temp_dxf,
+        triangulate_polygon_2d,
+    )
+else:
+    from ease_cad import (
+        _is_convex_ccw_2d,
+        _newell_normal,
+        _plane_basis,
+        _signed_area_2d,
+        convert_dwg_to_temp_dxf,
+        triangulate_polygon_2d,
+    )
 
 # Fixed, visually distinct preview colours per surface role
 LAYER_COLORS: Dict[str, str] = {
@@ -1146,8 +1152,12 @@ def check_model(
 
         # Render HTML viewer AFTER final QAReport is built so badge & checks match
         if html_path is not None and faces:
-            from setup_config import load_config
-            from viewer_html import render_html_viewer
+            if __package__:
+                from .setup_config import load_config
+                from .viewer_html import render_html_viewer
+            else:
+                from setup_config import load_config
+                from viewer_html import render_html_viewer
 
             eff_viewer_units = display_units or load_config(start_dir=src.parent)["units"]
             render_html_viewer(

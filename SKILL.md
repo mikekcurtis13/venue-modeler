@@ -31,7 +31,8 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 - **Optional:**
   - `pymupdf` (`pip install pymupdf`) — required for `scripts/pdf_tools.py`
   - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with `ODA_FILE_CONVERTER`. To avoid desktop GUI popups on macOS, deploy [`deploy/oda-railway/`](deploy/oda-railway/) to your own private Railway/Docker instance and configure it via `python scripts/setup_config.py --oda-url <url> --oda-token <token>` (check with `--check-oda`). Set `ODA_MODE=remote|local|auto` to control backend selection, or `ODA_CONVERTER_URL=""` to explicitly disable remote ODA — see [`references/self-host-oda.md`](references/self-host-oda.md). Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
-- If the skill isn't in `~/.claude/skills` or `~/.agents/skills` (or installed via `pip install -e .`), set `EASE_SKILL_DIR` to its `scripts` folder.
+- If installed via `pip install -e .` (recommended), use the unified CLI **`venue-modeler <command>`** (`setup`, `check`, `export`, `view`, `inspect`, `merge`, `pdf`, `skp`, `xld`) from any project directory and import `from venue_modeler import RoomModel`.
+- When running directly from a cloned skill directory without `pip install -e .`, invoke `<skill_dir>/scripts/<tool>.py` (where `<skill_dir>` is the installed skill folder, e.g. `~/.claude/skills/venue-modeler` or `~/.agents/skills/venue-modeler`). If stored elsewhere, set `EASE_SKILL_DIR` to its `scripts` folder.
 
 ---
 
@@ -52,6 +53,8 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 
 ## 8-Step Workflow
 
+> **Running CLI commands from any project folder:** If `venue-modeler` is installed (`pip install -e .`), substitute `venue-modeler <cmd>` for `python <skill_dir>/scripts/<tool>.py` (e.g. `venue-modeler setup`, `venue-modeler check`, `venue-modeler export`, `venue-modeler view`, `venue-modeler xld`).
+
 ### 1. Check Existing Project & Minimal-Input Kickoff
 Look for any existing EASE model or CAD work in the project folder. If a designer has already edited a model, build on their file and **never overwrite it**.
 
@@ -59,13 +62,14 @@ Look for any existing EASE model or CAD work in the project folder. If a designe
 Check whether the user has saved preferences:
 
 ```bash
-python scripts/setup_config.py --show --json
+venue-modeler setup --show --json
+# Or without package install: python <skill_dir>/scripts/setup_config.py --show --json
 ```
 
 If `"configured": false`, ask **once** for their **preferred units (`ft` or `m`)** and **default export targets** (e.g., `ease5`, `fulcrum`, `jbl`, `mapp3d`, `universal`, `underlay`), then persist them:
 
 ```bash
-python scripts/setup_config.py --units <ft|m> --targets ease5,fulcrum,jbl
+venue-modeler setup --units <ft|m> --targets ease5,fulcrum,jbl
 ```
 
 Preferences live at `~/.config/venue-modeler/config.json` and can be updated anytime (or overridden per repo with `--project` → `.venue-modeler.json`). Explicit `--units` / `--targets` flags always win, and canonical **EASE 5** DXF/DWG outputs always remain in **inches** (`$INSUNITS = 1`).
@@ -87,7 +91,7 @@ When a drawing set contains multiple rooms (sanctuary + fellowship hall + gym), 
 Before writing code, list every key coordinate and elevation in feet — room outline corners, stage depth/height, floor rake, ceiling/gable heights, balcony tiers, large glass/panel bounds — each tagged with its source sheet (or explicitly marked `[ASSUMED]`).
 
 ### 5. Build with `build_ease_model.py`
-Write a short, reproducible `build_ease_model.py` script using `scripts/ease_cad.py` and save it alongside the output model so revisions after designer feedback are fast and repeatable.
+Write a short, reproducible `build_ease_model.py` script using `venue_modeler` (`scripts/ease_cad.py`) and save it alongside the output model so revisions after designer feedback are fast and repeatable.
 
 > **Concave / L-shaped / notched rooms:** Always use `m.walls_around(outline, ...)` or pass an explicit `normal=` to `m.wall(...)`. Never rely on a single `inside_point` for concave perimeters — it will flip walls on notched corners.
 
@@ -99,38 +103,40 @@ import os
 from pathlib import Path
 import sys
 
-if importlib.util.find_spec("ease_cad") is None:
-    here = Path(__file__).resolve().parent
-    candidates = []
-    if os.environ.get("EASE_SKILL_DIR"):
-        candidates.append(Path(os.environ["EASE_SKILL_DIR"]))
-    for ancestor in [here, *here.parents]:
-        candidates.append(ancestor / ".claude/skills/venue-modeler/scripts")
-        candidates.append(ancestor / ".agents/skills/venue-modeler/scripts")
-        candidates.append(ancestor / ".claude/skills/acoustic-venue-model/scripts")
-        candidates.append(ancestor / ".agents/skills/acoustic-venue-model/scripts")
-        candidates.append(ancestor / ".claude/skills/ease-room-model/scripts")
-    candidates.extend([
-        Path.home() / ".claude/skills/venue-modeler/scripts",
-        Path.home() / ".agents/skills/venue-modeler/scripts",
-        Path.home() / ".claude/skills/acoustic-venue-model/scripts",
-        Path.home() / ".agents/skills/acoustic-venue-model/scripts",
-        Path.home() / ".claude/skills/ease-room-model/scripts",
-        here / "scripts",
-    ])
-    for path in candidates:
-        if (path / "ease_cad.py").is_file():
-            sys.path.insert(0, str(path))
-            break
-    else:
-        tried = "\n  - ".join(str(p) for p in candidates)
-        sys.exit(
-            "Could not find ease_cad.py. Tried:\n"
-            f"  - {tried}\n"
-            "Install the package (`pip install -e .`) or set EASE_SKILL_DIR to the skill's scripts folder."
-        )
-
-from ease_cad import RoomModel
+try:
+    from venue_modeler.ease_cad import RoomModel
+except ImportError:
+    if importlib.util.find_spec("ease_cad") is None:
+        here = Path(__file__).resolve().parent
+        candidates = []
+        if os.environ.get("EASE_SKILL_DIR"):
+            candidates.append(Path(os.environ["EASE_SKILL_DIR"]))
+        for ancestor in [here, *here.parents]:
+            candidates.append(ancestor / ".claude/skills/venue-modeler/scripts")
+            candidates.append(ancestor / ".agents/skills/venue-modeler/scripts")
+            candidates.append(ancestor / ".claude/skills/acoustic-venue-model/scripts")
+            candidates.append(ancestor / ".agents/skills/acoustic-venue-model/scripts")
+            candidates.append(ancestor / ".claude/skills/ease-room-model/scripts")
+        candidates.extend([
+            Path.home() / ".claude/skills/venue-modeler/scripts",
+            Path.home() / ".agents/skills/venue-modeler/scripts",
+            Path.home() / ".claude/skills/acoustic-venue-model/scripts",
+            Path.home() / ".agents/skills/acoustic-venue-model/scripts",
+            Path.home() / ".claude/skills/ease-room-model/scripts",
+            here / "scripts",
+        ])
+        for path in candidates:
+            if (path / "ease_cad.py").is_file():
+                sys.path.insert(0, str(path))
+                break
+        else:
+            tried = "\n  - ".join(str(p) for p in candidates)
+            sys.exit(
+                "Could not find ease_cad.py. Tried:\n"
+                f"  - {tried}\n"
+                "Install the package (`pip install -e .`) or set EASE_SKILL_DIR to the skill's scripts folder."
+            )
+    from ease_cad import RoomModel
 
 m = RoomModel(units="ft")
 
@@ -165,22 +171,22 @@ m.save("EASE_Model/Venue_R1.dwg")
 ```
 
 ### 6. Check Dimensions & Inspect Interactively (PNG + HTML Viewer)
-Run `scripts/check_model.py` on the exported DXF/DWG, passing your Step 4 control dimensions with `--expect`:
+Run `venue-modeler check` (or `python <skill_dir>/scripts/check_model.py`) on the exported DXF/DWG, passing your Step 4 control dimensions with `--expect`:
 
 ```bash
-python scripts/check_model.py "EASE_Model/Venue_R1.dxf" \
+venue-modeler check "EASE_Model/Venue_R1.dxf" \
   --expect width=50,depth=78,house_depth=60,stage_depth=18,stage_height=3,ceiling_min=18,ceiling_max=24
 
 # On revisions (_R2, _R3, ...), diff against the previous revision to catch collateral changes
-python scripts/check_model.py "EASE_Model/Venue_R2.dxf" --diff "EASE_Model/Venue_R1.dxf"
+venue-modeler check "EASE_Model/Venue_R2.dxf" --diff "EASE_Model/Venue_R1.dxf"
 ```
 
 - By default, `check_model.py` writes **both** a 4-view preview PNG (`<model>_preview.png`) and a **self-contained offline interactive 3D HTML viewer** (`<model>_viewer.html`). Use `--no-html` to skip only the HTML, or `--no-preview` to skip both.
 - Fix every `[ERROR]` (units, `3DFACE`s, non-planar faces, overlaps, open edges, flipped normals, and `--expect` dimension mismatches) until it exits `0`. Pass only **independent source-sheet control dimensions** to `--expect` (not values echoed from `build_ease_model.py`). Review the printed **Sanity Receipt** (footprint, house/stage breakdown, heights, volume) and any advisory architectural `[WARN]`s.
-- Also run `check_model.py "<model>.dwg" --no-preview` after export to verify the `.dwg` round-trip matches the `.dxf` counts, extents, and volume.
+- Also run `venue-modeler check "<model>.dwg" --no-preview` after export to verify the `.dwg` round-trip matches the `.dxf` counts, extents, and volume.
 - Use `--outdoor` for open-air venues (stadiums, amphitheaters).
 - **Open the HTML viewer in the harness browser by default** once `check_model.py` finishes (unless the user passed `--no-html` or `--no-preview`):
-  1. Launch `python scripts/viewer_html.py --serve "<model>_viewer.html"` as a background daemon (serves **only** that single HTML file on `127.0.0.1` with no directory listing and prints `Viewer URL: http://127.0.0.1:<port>/...`).
+  1. Launch `venue-modeler view --serve "<model>_viewer.html"` (or `python <skill_dir>/scripts/viewer_html.py --serve "<model>_viewer.html"`) as a background daemon (serves **only** that single HTML file on `127.0.0.1` with no directory listing and prints `Viewer URL: http://127.0.0.1:<port>/...`).
   2. Open that printed `http://127.0.0.1:<port>/...` URL directly in the **harness's built-in browser** (do not use OS shell `open` / `xdg-open` when a harness browser is available), confirm the 3D canvas and QA badge render, and leave it open so the user can orbit, toggle layers, adjust X-ray opacity, inspect inward normal arrows, and click-measure key dimensions (`ft-in` / `m`).
 
 ### 7. Deliver & Export to Other Targets
@@ -191,10 +197,10 @@ Place canonical EASE 5 deliverables in the project's EASE model folder:
 - `MODEL NOTES.txt` documenting: source files/sheets, scale references, coordinate origin, key dimensions & heights, suggested EASE acoustic materials per layer, explicit assumptions, and revision log.
 - Save subsequent revisions as `_R2`, `_R3`, … alongside previous versions without overwriting.
 
-If the user requested additional formats or software targets, export from the validated canonical EASE 5 DXF/DWG with `scripts/export_model.py` (non-EASE exports collapse collinear T-junction vertices and emit clean **4-vertex quads** with hidden internal diagonals):
+If the user requested additional formats or software targets, export from the validated canonical EASE 5 DXF/DWG with `venue-modeler export` (or `python <skill_dir>/scripts/export_model.py`; non-EASE exports collapse collinear T-junction vertices and emit clean **4-vertex quads** with hidden internal diagonals):
 
 ```bash
-python scripts/export_model.py "EASE_Model/Venue_R1.dxf" \
+venue-modeler export "EASE_Model/Venue_R1.dxf" \
   --targets fulcrum,jbl,mapp3d,universal,dae,ease-focus-3 \
   --out-dir "EASE_Model/exports"
 ```
@@ -228,13 +234,13 @@ Create or inspect AFMG `.xld` loudspeaker files in the exact same room coordinat
 
 ```bash
 # Create .xld from a CSV in feet (label, speaker, x, y, z + ver/hor/rot OR aim_x/aim_y/aim_z)
-python scripts/xld.py write speakers.csv "EASE_Model/Venue_Speakers.xld"
+venue-modeler xld write speakers.csv "EASE_Model/Venue_Speakers.xld"
 
 # Read any .xld (EASE, Focus, ArrayCalc) and check containment + audience hit against the room model
-python scripts/xld.py read "Venue_Speakers.xld" --model "EASE_Model/Venue_R1.dxf" --csv schedule.csv
+venue-modeler xld read "Venue_Speakers.xld" --model "EASE_Model/Venue_R1.dxf" --csv schedule.csv
 
 # Generate a 6-box aiming calibration .xld (Hor, Ver, Rot) to verify Ver/Hor/Rot = 0 once in EASE 5
-python scripts/xld.py calibrate cal.xld --speaker "<Exact GLL Display Name>"
+venue-modeler xld calibrate cal.xld --speaker "<Exact GLL Display Name>"
 ```
 
 ---
