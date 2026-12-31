@@ -14,6 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       xvfb \
       xauth \
       libgl1 \
+      libglx0 \
+      libopengl0 \
       libegl1 \
       libglib2.0-0 \
       libdbus-1-3 \
@@ -48,7 +50,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends /tmp/oda.deb \
     && rm -f /tmp/oda.deb \
     && rm -rf /var/lib/apt/lists/* \
-    && (command -v ODAFileConverter || ls -la /usr/bin/ODA* /opt/ODA* 2>/dev/null)
+    && (command -v ODAFileConverter || ls -la /usr/bin/ODA* /opt/ODA* 2>/dev/null) \
+    && (ODA_REAL=$(find /usr/bin/ODAFileConverter* /opt/ODAFileConverter* -type f -name ODAFileConverter 2>/dev/null | head -n1); \
+        ODA_DIR=$(dirname "${ODA_REAL}"); \
+        echo "Checking shared libraries for ${ODA_REAL} (dir=${ODA_DIR})"; \
+        LD_LIBRARY_PATH="${ODA_DIR}:${LD_LIBRARY_PATH:-}" ldd "${ODA_REAL}" | grep "not found" || echo "No missing direct shared libraries")
 
 WORKDIR /app
 COPY server.py /app/server.py
