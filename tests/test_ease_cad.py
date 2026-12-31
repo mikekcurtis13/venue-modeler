@@ -159,12 +159,16 @@ def test_concave_quad_triangulated_correctly():
 
 
 def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch):
-    """ODA_CONVERTER_URL bypasses local ODA and sends bearer token + query params."""
+    """ODA_CONVERTER_URL bypasses local ODA, validates payloads, blocks redirects, and honors opt-out."""
+    import json
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
+    import pytest
     from ease_cad import _convert_via_remote_oda, convert_dxf_to_dwg, convert_dwg_to_temp_dxf
 
-    seen = {}
+    valid_dwg = b"AC1032_FAKE_DWG_BODY"
+    valid_dxf = b"0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF\n"
+    seen = {"mode": "ok"}
 
     class MockHandler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -172,14 +176,25 @@ def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch
             seen["path"] = self.path
             seen["auth"] = self.headers.get("Authorization")
             seen["body"] = self.rfile.read(length)
+            if seen["mode"] == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "https://evil.example/steal")
+                self.end_headers()
+                return
+            if seen["mode"] == "html":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"<html><body>Login</body></html>")
+                return
             if seen["auth"] != "Bearer secret-tok":
                 self.send_response(401)
                 self.end_headers()
                 self.wfile.write(b"unauthorized")
                 return
+            body = valid_dxf if "to=dxf" in self.path else valid_dwg
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b"CONVERTED_BYTES")
+            self.wfile.write(body)
 
         def log_message(self, format, *args):
             pass
@@ -199,25 +214,39 @@ def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch
         monkeypatch.setenv("ODA_CONVERTER_URL", f"http://127.0.0.1:{port}")
         monkeypatch.setenv("ODA_CONVERTER_TOKEN", "secret-tok")
         dwg_out = convert_dxf_to_dwg(src, tmp_path / "sample.dwg")
-        assert dwg_out.read_bytes() == b"CONVERTED_BYTES"
+        assert dwg_out.read_bytes() == valid_dwg
         assert "from=dxf" in seen["path"] and "to=dwg" in seen["path"]
         assert seen["body"] == b"RAW_DXF"
 
         tmp_dxf, tmp_ctx = convert_dwg_to_temp_dxf(dwg_out)
         try:
-            assert tmp_dxf.read_bytes() == b"CONVERTED_BYTES"
+            assert tmp_dxf.read_bytes() == valid_dxf
             assert "from=dwg" in seen["path"] and "to=dxf" in seen["path"]
         finally:
             tmp_ctx.cleanup()
 
+        # Reject invalid HTML 200 payload (proxy/login page)
+        seen["mode"] = "html"
+        with pytest.raises(RuntimeError, match="invalid DWG payload"):
+            convert_dxf_to_dwg(src, tmp_path / "bad.dwg")
+
+        # Reject HTTP redirects so bearer tokens are never leaked cross-origin
+        seen["mode"] = "redirect"
+        with pytest.raises(RuntimeError, match="HTTP 302"):
+            convert_dxf_to_dwg(src, tmp_path / "redir.dwg")
+        seen["mode"] = "ok"
+
         # Wrong token -> raises RuntimeError
-        import pytest
         monkeypatch.setenv("ODA_CONVERTER_TOKEN", "wrong")
         with pytest.raises(RuntimeError, match="HTTP 401"):
             convert_dxf_to_dwg(src, tmp_path / "fail.dwg")
 
-        # Config fallback when env vars are unset (standalone ease_cad reader)
-        import json
+        # Insecure non-loopback http:// rejected
+        monkeypatch.setenv("ODA_CONVERTER_URL", "http://remote.example.test")
+        with pytest.raises(ValueError, match="insecure http://"):
+            convert_dxf_to_dwg(src, tmp_path / "insecure.dwg")
+
+        # Config fallback when env vars are unset
         monkeypatch.delenv("ODA_CONVERTER_URL", raising=False)
         monkeypatch.delenv("ODA_CONVERTER_TOKEN", raising=False)
         cfg_file = tmp_path / "oda_cfg.json"
@@ -230,7 +259,22 @@ def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch
         )
         monkeypatch.setenv("VENUE_MODELER_CONFIG", str(cfg_file))
         dwg_cfg = convert_dxf_to_dwg(src, tmp_path / "sample_cfg.dwg")
-        assert dwg_cfg.read_bytes() == b"CONVERTED_BYTES"
+        assert dwg_cfg.read_bytes() == valid_dwg
+
+        # Empty ODA_CONVERTER_URL explicitly disables remote ODA (does not fall through to config)
+        monkeypatch.setenv("ODA_CONVERTER_URL", "")
+        assert _convert_via_remote_oda(src, "dwg") is None
+
+        # ODA_MODE=remote fails cleanly when disabled
+        monkeypatch.setenv("ODA_MODE", "remote")
+        with pytest.raises(RuntimeError, match="ODA_MODE=remote"):
+            _convert_via_remote_oda(src, "dwg")
+
+        # ODA_MODE=local bypasses remote config completely
+        monkeypatch.delenv("ODA_CONVERTER_URL", raising=False)
+        monkeypatch.setenv("ODA_MODE", "local")
+        assert _convert_via_remote_oda(src, "dwg") is None
+        monkeypatch.delenv("ODA_MODE", raising=False)
 
         # Env var overrides config URL (pointing at unreachable port -> fails even though config is valid)
         monkeypatch.setenv("ODA_CONVERTER_URL", "http://127.0.0.1:1")
@@ -239,3 +283,39 @@ def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_wall_with_bands_and_gable_ceiling(tmp_path: Path):
+    """wall_with_bands and gable_ceiling produce clean closed geometry on concave footprint."""
+    from check_model import check_model
+
+    m = RoomModel(units="ft")
+    # Stepped/notched footprint symmetric across X = 0
+    outline = [(-20, -30), (20, -30), (20, 0), (12, 0), (12, 10), (-12, 10), (-12, 0), (-20, 0)]
+    slope = 0.25  # 3:12
+    z_ridge = 25.0
+
+    def z_roof(x, y=0.0):
+        return z_ridge - slope * abs(x)
+
+    m.floor(outline, z=0.0, layer="FLOOR")
+    m.gable_ceiling(outline, ridge_x=0.0, z_ridge=z_ridge, slope=slope, layer="CEILING")
+
+    # Build right side wall (edge 1: (20,-30)->(20,0)) with two flush acoustic panel bands
+    m.walls_around(outline, z_bottom=0.0, z_top=z_roof, layer="WALLS", ridge_x=0.0, skip_edges=[1])
+    m.wall_with_bands(
+        (20, -30), (20, 0), 0.0, z_roof,
+        bands=[(4.0, 26.0, 6.0, 10.0, "ACOUSTIC PANEL"), (4.0, 26.0, 12.0, 16.0, "ACOUSTIC PANEL")],
+        layer="WALLS",
+        normal=(-1, 0, 0),
+    )
+
+    out = tmp_path / "concave_gable.dxf"
+    m.save_dxf(out)
+    rep = check_model(out)
+    assert rep.passed, rep.errors
+    assert rep.layer_counts["ACOUSTIC PANEL"] == 2
+    assert rep.layer_counts["CEILING"] == 2
+    assert rep.open_edges == 0
+    assert rep.flipped_edges == 0
+    assert rep.overlapping_faces == 0

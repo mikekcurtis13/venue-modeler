@@ -15,11 +15,16 @@ inline <script> embedding. Uses non-indexed WebGL 1 drawArrays() so models with
 
 from __future__ import annotations
 
+import argparse
 import html
 import json
 import math
+import re
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from urllib.parse import quote, unquote, urlparse
 
 import numpy as np
 
@@ -120,8 +125,19 @@ def _build_viewer_payload(
             for a, b in f.boundary_edges:
                 layer_edges.extend([vert_offset + int(a), vert_offset + int(b)])
 
-            # Inward normal arrow starting at face centroid
-            centroid = pts_ft.mean(axis=0)
+            # Inward normal arrow starting inside the face: centroid of largest triangle
+            # (guaranteed strictly inside concave, U-shaped, and holed polygons).
+            if f.triangles:
+                best_area = -1.0
+                centroid = pts_ft[f.triangles[0][0]]
+                for i0, i1, i2 in f.triangles:
+                    p0, p1, p2 = pts_ft[i0], pts_ft[i1], pts_ft[i2]
+                    a = float(np.linalg.norm(np.cross(p1 - p0, p2 - p0)))
+                    if a > best_area:
+                        best_area = a
+                        centroid = (p0 + p1 + p2) / 3.0
+            else:
+                centroid = pts_ft.mean(axis=0)
             n = np.asarray(f.normal, dtype=float)
             n_len = float(np.linalg.norm(n))
             if n_len > 1e-8:
@@ -181,6 +197,17 @@ def _build_viewer_payload(
     vol_ft3 = getattr(report, "volume_ft3", None)
     vol_clean = _round_finite(vol_ft3, 1) if vol_ft3 is not None and math.isfinite(float(vol_ft3)) else None
 
+    def _sanitize_point_markers(items: Sequence[Dict[str, Any]], key: str) -> List[List[float]]:
+        out: List[List[float]] = []
+        for item in items or []:
+            pt = item.get(key)
+            if isinstance(pt, (list, tuple)) and len(pt) == 3:
+                try:
+                    out.append([_round_finite(pt[0]), _round_finite(pt[1]), _round_finite(pt[2])])
+                except ValueError:
+                    continue
+        return out
+
     return {
         "title": str(title),
         "units": unit_mode,
@@ -190,6 +217,8 @@ def _build_viewer_payload(
             "open_edges": _sanitize_defect_edges(defects.get("open_edges", [])),
             "flipped_edges": _sanitize_defect_edges(defects.get("flipped_edges", [])),
             "non_manifold_edges": _sanitize_defect_edges(defects.get("non_manifold_edges", [])),
+            "non_planar_pts": _sanitize_point_markers(defects.get("non_planar", []), "worst_vertex_ft"),
+            "overlap_pts": _sanitize_point_markers(defects.get("overlaps", []), "point_ft"),
         },
         "qa": {
             "passed": bool(getattr(report, "passed", False)),
@@ -278,6 +307,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     top: 66px; right: 12px; width: 256px; max-height: calc(100% - 130px);
     overflow-y: auto; padding: 10px;
   }
+  .hud.collapsed { display: none; }
+  @media (max-width: 920px) {
+    #sidebar, #qa-panel { max-width: calc(100% - 24px); }
+    #model-title { max-width: 190px; }
+  }
   .section-title {
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
     color: var(--muted); font-weight: 700; margin: 0 0 6px 0;
@@ -334,10 +368,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
   <div class="spacer"></div>
   <div class="btn-group">
+    <button id="btn-toggle-layers" type="button">Layers</button>
+    <button id="btn-toggle-qa" type="button">QA</button>
     <button id="btn-measure" type="button">Measure</button>
     <button id="btn-normals" type="button">Normals</button>
     <button id="btn-units" type="button">ft-in</button>
     <button id="btn-reset" type="button">Reset</button>
+    <button id="btn-external" type="button" style="display:none;" title="Launch in default OS browser">External &#8599;</button>
   </div>
 </div>
 
@@ -457,7 +494,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     } else if (m.height !== null && m.height !== undefined) {
       addKV(stats, "Height (Z)", fmtLen(m.height));
     }
-    addKV(stats, "Volume", fmtVol(DATA.qa.volume_ft3));
+    if (!DATA.qa.units_ok) {
+      addKV(stats, "Units WARNING", "UNVERIFIED ($INSUNITS=" + DATA.qa.units_code + ")");
+    }
+    const volText = fmtVol(DATA.qa.volume_ft3) + (DATA.qa.volume_note ? " (" + DATA.qa.volume_note + ")" : "");
+    addKV(stats, "Volume", volText);
     addKV(stats, "Faces", DATA.qa.structural_face_count + " struct / " + DATA.qa.audience_face_count + " aud");
     addKV(stats, "Open / Flipped", DATA.qa.open_edges + " / " + DATA.qa.flipped_edges);
     if (DATA.qa.non_manifold_edges > 0 || DATA.qa.overlapping_faces > 0) {
@@ -716,9 +757,22 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     (edges || []).forEach(e => out.push(e[0], e[1], e[2], e[3], e[4], e[5]));
     return { buf: out.length ? makeBuf(out) : null, count: out.length / 3 };
   }
+  function makePointCrossBuf(pts, half) {
+    const out = [];
+    (pts || []).forEach(p => {
+      const x = p[0], y = p[1], z = p[2];
+      out.push(x - half, y, z, x + half, y, z);
+      out.push(x, y - half, z, x, y + half, z);
+      out.push(x, y, z - half, x, y, z + half);
+    });
+    return { buf: out.length ? makeBuf(out) : null, count: out.length / 3 };
+  }
   const openBuf = makeDefectBuf(DATA.defects.open_edges);
   const flipBuf = makeDefectBuf(DATA.defects.flipped_edges);
   const nonManBuf = makeDefectBuf(DATA.defects.non_manifold_edges);
+  const markerHalf = Math.max(0.8, maxSpan * 0.015);
+  const nonPlanarBuf = makePointCrossBuf(DATA.defects.non_planar_pts, markerHalf);
+  const overlapBuf = makePointCrossBuf(DATA.defects.overlap_pts, markerHalf);
 
   // Origin axes triad
   const axLen = Math.max(4, maxSpan * 0.12);
@@ -929,6 +983,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     drawLineBuf(openBuf.buf, openBuf.count, [1.0, 0.16, 0.10, 1.0], mvp);
     drawLineBuf(flipBuf.buf, flipBuf.count, [0.96, 0.62, 0.04, 1.0], mvp);
     drawLineBuf(nonManBuf.buf, nonManBuf.count, [0.99, 0.88, 0.28, 1.0], mvp);
+    drawLineBuf(nonPlanarBuf.buf, nonPlanarBuf.count, [0.93, 0.28, 0.60, 1.0], mvp);
+    drawLineBuf(overlapBuf.buf, overlapBuf.count, [0.66, 0.33, 0.97, 1.0], mvp);
 
     // Tape measure line
     if (measurePts.length === 2) {
@@ -954,7 +1010,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       cam.target = [cx0, cy0, cz0];
       cam.yaw = Math.PI * 0.5; cam.pitch = 0.0; cam.dist = Math.max(spanY, spanZ) * 1.5 + spanX * 0.5;
     } else if (name === "stage") {
-      const stageTop = DATA.qa.measured_dims_ft.stage_height || 0;
+      const floorBase = DATA.qa.measured_dims_ft.floor_min || 0;
+      const stageTop = floorBase + (DATA.qa.measured_dims_ft.stage_height || 0);
       const eyeY = Math.min(Math.max(bb.y[0] + 2, 2.0), bb.y[1] - 2);
       const eyeZ = Math.min(Math.max(stageTop + 5.5, bb.z[0] + 2), bb.z[1] - 1.5);
       const lookDist = Math.max(12, spanY * 0.5);
@@ -1134,6 +1191,52 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     draw();
   });
 
+  // Collapsible side panels (auto-collapse on narrow panes so the 3D view stays clear)
+  const sidebarEl = document.getElementById("sidebar");
+  const qaPanelEl = document.getElementById("qa-panel");
+  const btnToggleLayers = document.getElementById("btn-toggle-layers");
+  const btnToggleQA = document.getElementById("btn-toggle-qa");
+  const topbarEl = document.getElementById("topbar");
+
+  function syncPanelTop() {
+    const topPx = Math.ceil(topbarEl.getBoundingClientRect().bottom + 8);
+    const maxH = "calc(100% - " + (topPx + 56) + "px)";
+    sidebarEl.style.top = topPx + "px";
+    qaPanelEl.style.top = topPx + "px";
+    sidebarEl.style.maxHeight = maxH;
+    qaPanelEl.style.maxHeight = maxH;
+  }
+
+  function setPanelOpen(el, btn, open) {
+    el.classList.toggle("collapsed", !open);
+    btn.classList.toggle("active", open);
+    syncPanelTop();
+  }
+
+  const startOpen = window.innerWidth >= 920;
+  setPanelOpen(sidebarEl, btnToggleLayers, startOpen);
+  setPanelOpen(qaPanelEl, btnToggleQA, startOpen);
+  btnToggleLayers.addEventListener("click", () => {
+    setPanelOpen(sidebarEl, btnToggleLayers, sidebarEl.classList.contains("collapsed"));
+  });
+  btnToggleQA.addEventListener("click", () => {
+    setPanelOpen(qaPanelEl, btnToggleQA, qaPanelEl.classList.contains("collapsed"));
+  });
+  window.addEventListener("resize", syncPanelTop);
+
+  // External default-browser launcher (shown only when served over loopback HTTP)
+  const btnExternal = document.getElementById("btn-external");
+  const isLoopbackHttp = location.protocol === "http:" && (location.hostname === "127.0.0.1" || location.hostname === "localhost");
+  if (isLoopbackHttp) {
+    btnExternal.style.display = "inline-block";
+    btnExternal.addEventListener("click", () => {
+      btnExternal.disabled = true;
+      fetch("/open-external", { method: "POST" })
+        .catch(() => {})
+        .finally(() => { setTimeout(() => { btnExternal.disabled = false; }, 400); });
+    });
+  }
+
   // Read-only diagnostic hook for automated smoke checks
   window.__easeViewer = {
     getStats: () => ({
@@ -1186,6 +1289,137 @@ def render_html_viewer(
     payload = _build_viewer_payload(faces, report, display_title, default_units=eff_units)
     safe_json = _safe_json_for_script(payload)
     safe_title = html.escape(display_title, quote=True)
-    html_text = _HTML_TEMPLATE.replace("__TITLE__", safe_title).replace("__MODEL_JSON__", safe_json)
+    html_text = re.sub(
+        r"__TITLE__|__MODEL_JSON__",
+        lambda m: safe_title if m.group(0) == "__TITLE__" else safe_json,
+        _HTML_TEMPLATE,
+    )
     out.write_text(html_text, encoding="utf-8")
     return out
+
+
+def _create_single_file_server(
+    html_path: Union[str, Path],
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    open_fn: Optional[Callable[[str], Any]] = None,
+) -> Tuple[ThreadingHTTPServer, str]:
+    """Create a loopback HTTP server serving only ``html_path`` (no directory listing)."""
+    target = Path(html_path).expanduser().resolve()
+    if not target.is_file():
+        raise FileNotFoundError(f"Viewer HTML file not found: {target}")
+    if target.suffix.lower() not in (".html", ".htm"):
+        raise ValueError(f"Refusing to serve non-HTML file: {target.name}")
+
+    filename = target.name
+    encoded_name = quote(filename)
+    allowed_paths = {"/", f"/{filename}"}
+    launcher = open_fn if open_fn is not None else webbrowser.open
+    server_url_ref: List[str] = [""]
+
+    class _SingleFileHandler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            req_path = unquote(urlparse(self.path).path)
+            if req_path not in allowed_paths:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                body = b"Not found"
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self) -> None:  # noqa: N802
+            req_path = unquote(urlparse(self.path).path)
+            if req_path != "/open-external":
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+
+            actual_port = self.server.server_address[1]
+            allowed_hosts = {f"127.0.0.1:{actual_port}", f"localhost:{actual_port}"}
+            allowed_origins = {f"http://127.0.0.1:{actual_port}", f"http://localhost:{actual_port}"}
+            req_host = (self.headers.get("Host") or "").strip().lower()
+            req_origin = (self.headers.get("Origin") or "").strip().lower()
+            if req_host and req_host not in allowed_hosts:
+                self._send_json(403, {"ok": False, "error": "forbidden host"})
+                return
+            if req_origin and req_origin not in allowed_origins:
+                self._send_json(403, {"ok": False, "error": "forbidden origin"})
+                return
+
+            try:
+                launcher(server_url_ref[0])
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    server = ThreadingHTTPServer((host, int(port)), _SingleFileHandler)
+    actual_port = server.server_address[1]
+    url = f"http://{host}:{actual_port}/{encoded_name}"
+    server_url_ref[0] = url
+    return server, url
+
+
+def serve_viewer_html(
+    html_path: Union[str, Path],
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+) -> None:
+    """Serve a single generated viewer HTML file on loopback until interrupted."""
+    server, url = _create_single_file_server(html_path, host=host, port=port)
+    print(f"Viewer URL: {url}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Serve a single self-contained venue-modeler HTML viewer on 127.0.0.1."
+    )
+    parser.add_argument(
+        "--serve",
+        required=True,
+        metavar="VIEWER_HTML",
+        help="Path to the generated <model>_viewer.html file to serve",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Loopback port to bind on 127.0.0.1 (default: 0 = ephemeral free port)",
+    )
+    args = parser.parse_args(argv)
+    serve_viewer_html(args.serve, host="127.0.0.1", port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

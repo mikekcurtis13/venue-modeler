@@ -51,10 +51,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import ezdxf
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -1131,11 +1127,18 @@ def _export_focus3(
 
     rows: List[Dict[str, Any]] = []
     classified_items: List[Tuple[ExtractedFace, Dict[str, Any]]] = []
-    for idx, f in enumerate(audience_faces, 1):
+    zone_labels_for_plot: List[Tuple[str, float, float]] = []
+
+    def _face_center_xy(face: ExtractedFace) -> Tuple[float, float]:
+        pts = np.asarray(face.vertices, dtype=float) * scale
+        return (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
+
+    for f in audience_faces:
         ring_idx = _trace_outer_ring_indices(f)
         if ring_idx is None:
+            zid = f"Z{len(rows) + 1:02d}"
             rows.append({
-                "Zone ID": f"Z{idx:02d}",
+                "Zone ID": zid,
                 "Area ID": "A01",
                 "Layer": f.layer,
                 "Shape": "Custom/Unsupported",
@@ -1158,6 +1161,8 @@ def _export_focus3(
                 "Standing Ear Offset": f"{standing_ear:.2f}",
                 "Notes": "Could not trace single outer boundary ring; trace manually over plan underlay.",
             })
+            lx, ly = _face_center_xy(f)
+            zone_labels_for_plot.append((zid, lx, ly))
             continue
 
         pts_scaled = [
@@ -1166,8 +1171,9 @@ def _export_focus3(
         ]
         cls = _classify_quad_for_focus3(pts_scaled, tol_len=tol_len)
         if cls is None:
+            zid = f"Z{len(rows) + 1:02d}"
             rows.append({
-                "Zone ID": f"Z{idx:02d}",
+                "Zone ID": zid,
                 "Area ID": "A01",
                 "Layer": f.layer,
                 "Shape": "Custom/Unsupported",
@@ -1190,6 +1196,8 @@ def _export_focus3(
                 "Standing Ear Offset": f"{standing_ear:.2f}",
                 "Notes": f"{len(pts_scaled)}-vertex non-rectangular/non-symmetric polygon; trace manually over plan underlay.",
             })
+            lx, ly = _face_center_xy(f)
+            zone_labels_for_plot.append((zid, lx, ly))
             continue
 
         cx_plot = float(cls["front_center_x"] - cls["facing_vec"][0] * cls["plan_depth"] * 0.5)
@@ -1222,7 +1230,6 @@ def _export_focus3(
             "Notes": c.get("notes", ""),
         }
 
-    zone_labels_for_plot: List[Tuple[str, float, float]] = []
     if group_tiers and classified_items:
         groups: Dict[Tuple[str, int], List[Tuple[ExtractedFace, Dict[str, Any]]]] = defaultdict(list)
         for f, c in classified_items:
@@ -1355,6 +1362,11 @@ def _export_focus3(
         fig_h = px_long / 100.0
         fig_w = max(2.0, fig_h * (world_w / world_h))
 
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     fig = plt.figure(figsize=(fig_w, fig_h), dpi=100, facecolor="#FFFFFF")
     ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
     ax.set_xlim(x0, x1)
@@ -1486,23 +1498,35 @@ def export_for_target(
     audience_offset_ft: float = 0.0,
     group_tiers: bool = False,
     try_dwg: bool = False,
+    extracted: Optional[Tuple[List[ExtractedFace], int, Any]] = None,
 ) -> Tuple[List[Path], TargetSpec]:
     """Export a canonical EASE 5 DXF/DWG model to a format target or platform preset."""
     src = Path(src_path)
     raw_key = target.strip().lower()
     spec = resolve_target(target)
 
-    faces, insunits, _ = extract_model_faces(src, strict=True)
+    if polyface and force_3dface:
+        raise ValueError("Cannot pass both --polyface and --3dface.")
+    if spec.canonical == "ease5" and force_3dface:
+        raise ValueError(
+            "Canonical 'ease5' target requires POLYLINE polyface entities; --3dface is incompatible."
+        )
+
+    if extracted is not None:
+        faces, insunits, _ = extracted
+    else:
+        faces, insunits, _ = extract_model_faces(src, strict=True)
     if insunits != 1:
         raise ValueError(
             f"Expected canonical EASE 5 input in inches ($INSUNITS=1), got $INSUNITS={insunits}."
         )
 
     cfg = load_config(start_dir=src.parent)
-    if units is not None:
-        eff_units = units.lower()
-    elif spec.canonical == "ease5":
+    if spec.canonical == "ease5":
+        # Canonical EASE 5 exports are always inches ($INSUNITS=1), R2018, polyface.
         eff_units = "in"
+    elif units is not None:
+        eff_units = units.lower()
     elif cfg["configured"]:
         eff_units = cfg["units"]
     else:
@@ -1642,6 +1666,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("No export targets specified.")
 
     try:
+        # Extract (and convert DWG via ODA if needed) ONCE across all requested targets.
+        extracted = extract_model_faces(src, strict=True)
         for t in raw_targets:
             files, spec = export_for_target(
                 src,
@@ -1655,6 +1681,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 audience_offset_ft=args.audience_offset_ft,
                 group_tiers=args.group_tiers,
                 try_dwg=args.dwg,
+                extracted=extracted,
             )
             print(f"[{spec.canonical}] ({spec.status}) wrote:")
             for fp in files:

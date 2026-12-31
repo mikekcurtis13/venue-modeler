@@ -30,7 +30,7 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
   - `matplotlib >= 3.7.0`
 - **Optional:**
   - `pymupdf` (`pip install pymupdf`) — required for `scripts/pdf_tools.py`
-  - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with `ODA_FILE_CONVERTER`. To avoid desktop GUI popups on macOS, deploy the included [`deploy/oda-railway/`](deploy/oda-railway/) container to your own private Railway/Docker instance and save it via `python scripts/setup_config.py --oda-url <url> --oda-token <token>` (or `ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN` env vars) — see [`references/self-host-oda.md`](references/self-host-oda.md). Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
+  - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with `ODA_FILE_CONVERTER`. To avoid desktop GUI popups on macOS, deploy [`deploy/oda-railway/`](deploy/oda-railway/) to your own private Railway/Docker instance and configure it via `python scripts/setup_config.py --oda-url <url> --oda-token <token>` (check with `--check-oda`). Set `ODA_MODE=remote|local|auto` to control backend selection, or `ODA_CONVERTER_URL=""` to explicitly disable remote ODA — see [`references/self-host-oda.md`](references/self-host-oda.md). Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
 - If the skill isn't in `~/.claude/skills`, set `EASE_SKILL_DIR` to its `scripts` folder.
 
 ---
@@ -176,9 +176,12 @@ python scripts/check_model.py "EASE_Model/Venue_R2.dxf" --diff "EASE_Model/Venue
 ```
 
 - By default, `check_model.py` writes **both** a 4-view preview PNG (`<model>_preview.png`) and a **self-contained offline interactive 3D HTML viewer** (`<model>_viewer.html`). Use `--no-html` to skip only the HTML, or `--no-preview` to skip both.
-- Fix every `[ERROR]` (units, `3DFACE`s, non-planar faces, overlaps, open edges, flipped normals, and `--expect` dimension mismatches) until it exits `0`. Review the printed **Sanity Receipt** (footprint, house/stage breakdown, heights, volume) and any advisory architectural `[WARN]`s.
+- Fix every `[ERROR]` (units, `3DFACE`s, non-planar faces, overlaps, open edges, flipped normals, and `--expect` dimension mismatches) until it exits `0`. Pass only **independent source-sheet control dimensions** to `--expect` (not values echoed from `build_ease_model.py`). Review the printed **Sanity Receipt** (footprint, house/stage breakdown, heights, volume) and any advisory architectural `[WARN]`s.
+- Also run `check_model.py "<model>.dwg" --no-preview` after export to verify the `.dwg` round-trip matches the `.dxf` counts, extents, and volume.
 - Use `--outdoor` for open-air venues (stadiums, amphitheaters).
-- Open `<model>_viewer.html` in a browser to orbit, toggle layers, adjust X-ray opacity, inspect inward normal arrows, and click-measure key dimensions (`ft-in` / `m`).
+- **Open the HTML viewer in the harness browser by default** once `check_model.py` finishes (unless the user passed `--no-html` or `--no-preview`):
+  1. Launch `python scripts/viewer_html.py --serve "<model>_viewer.html"` as a background daemon (serves **only** that single HTML file on `127.0.0.1` with no directory listing and prints `Viewer URL: http://127.0.0.1:<port>/...`).
+  2. Open that printed `http://127.0.0.1:<port>/...` URL directly in the **harness's built-in browser** (do not use OS shell `open` / `xdg-open` when a harness browser is available), confirm the 3D canvas and QA badge render, and leave it open so the user can orbit, toggle layers, adjust X-ray opacity, inspect inward normal arrows, and click-measure key dimensions (`ft-in` / `m`).
 
 ### 7. Deliver & Export to Other Targets
 Place canonical EASE 5 deliverables in the project's EASE model folder:
@@ -240,14 +243,14 @@ python scripts/xld.py calibrate cal.xld --speaker "<Exact GLL Display Name>"
 
 | Script | Purpose |
 |---|---|
-| `scripts/ease_cad.py` | Room builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), automatic T-junction welding, DXF R2018 + local or self-hosted headless ODA DWG export. |
+| `scripts/ease_cad.py` | Room builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `wall_with_bands`, `walls_around`, `floor`, `ceiling`, `gable_ceiling`, `prism`, `audience`), automatic T-junction welding, DXF R2018 + hardened local or remote headless ODA DWG export. |
 | `scripts/check_model.py` | QA validator with localized 3D defect coordinates, `--expect` dimension checks, architectural sanity warnings, Sanity Receipt, `--diff` revision comparison, 4-view preview PNG, and interactive HTML viewer hook. Exits non-zero on errors. |
-| `scripts/viewer_html.py` | Generates a self-contained zero-CDN offline WebGL 3D HTML viewer with orbit/presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, and QA/defect HUD. |
+| `scripts/viewer_html.py` | Generates a self-contained zero-CDN offline WebGL 3D HTML viewer with orbit/presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, and QA/defect HUD; `--serve <viewer.html>` serves that single file on `127.0.0.1` for harness-browser preview. |
 | `scripts/export_model.py` | Format-first quad-preserving exporter (`ease5`, `dxf-3dface`, `obj`, `dae`, `universal`, `underlay`; optional triangulated `dxf-polyface`) plus platform presets (`fulcrum`, `jbl`, `mapp3d`, `coda`, `ease-focus-3`). |
 | `scripts/setup_config.py` | Manages first-run default units (`ft`/`m`) and export targets (`~/.config/venue-modeler/config.json` + optional `.venue-modeler.json` override). |
 | `scripts/merge_coplanar.py` | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | `scripts/inspect_cad.py` | Surveys client DWGs/DXFs, renders coordinate-grid plots, dumps wall line coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
-| `scripts/pdf_tools.py` | Indexes PDF drawing sets with thumbnails, renders full sheets or full-DPI `--crop` regions with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |
+| `scripts/pdf_tools.py` | Indexes PDF drawing sets (raster detection + paginated `--contact-sheet` title-block crops), renders full sheets or `--crop` / `--crop-norm` regions with calibrated feet rulers, extracts vector lines and `text` callouts, and performs single/dual-axis `calibrate` with skew projection. |
 | `scripts/skp_to_dxf.py` | Converts SketchUp `.skp` (via SketchUp C API) or exported `.obj` meshes into raw DXF ready for `merge_coplanar.py`. |
 | `scripts/xld.py` | Writes, reads, validates, and calibrates AFMG `.xld` loudspeaker files and checks room containment + audience-face hits. |
 

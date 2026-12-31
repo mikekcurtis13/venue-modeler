@@ -35,10 +35,6 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 
 
@@ -142,18 +138,196 @@ def _global_ticks(lo: float, hi: float, step: float) -> np.ndarray:
     return start + np.arange(n, dtype=float) * step
 
 
-def cmd_index(pdf_path: Path, thumbs_dir: Optional[Path]) -> int:
+_TITLE_BLOCK_PRESETS = {
+    # Normalized bottom-left displayed-sheet coords: (rx0, ry0, rx1, ry1)
+    "bottom-right": (0.86, 0.0, 1.0, 0.24),
+    "bottom-left": (0.0, 0.0, 0.14, 0.24),
+    "top-right": (0.86, 0.76, 1.0, 1.0),
+    "top-left": (0.0, 0.76, 0.14, 1.0),
+}
+
+_STANDARD_ARCH_SCALES = [
+    ('1/16" = 1\'-0"', 1.0 / 16.0),
+    ('3/32" = 1\'-0"', 3.0 / 32.0),
+    ('1/8" = 1\'-0"', 1.0 / 8.0),
+    ('3/16" = 1\'-0"', 3.0 / 16.0),
+    ('1/4" = 1\'-0"', 1.0 / 4.0),
+    ('3/8" = 1\'-0"', 3.0 / 8.0),
+    ('1/2" = 1\'-0"', 1.0 / 2.0),
+    ('3/4" = 1\'-0"', 3.0 / 4.0),
+    ('1" = 1\'-0"', 1.0),
+]
+
+
+def _parse_page_spec(spec: Optional[str], total_pages: int) -> List[int]:
+    """Parse 1-based page range spec like '1-5,40-55,71'."""
+    if not spec:
+        return list(range(1, total_pages + 1))
+    pages: List[int] = []
+    seen = set()
+    for part in spec.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a_s, b_s = tok.split("-", 1)
+            try:
+                a, b = int(a_s.strip()), int(b_s.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid --pages token '{tok}'.") from exc
+            if a < 1 or b < a or b > total_pages:
+                raise ValueError(f"Page range '{tok}' out of bounds (1..{total_pages}).")
+            for p in range(a, b + 1):
+                if p not in seen:
+                    seen.add(p)
+                    pages.append(p)
+        else:
+            try:
+                p = int(tok)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --pages token '{tok}'.") from exc
+            if p < 1 or p > total_pages:
+                raise ValueError(f"Page {p} out of bounds (1..{total_pages}).")
+            if p not in seen:
+                seen.add(p)
+                pages.append(p)
+    if not pages:
+        raise ValueError(f"No valid pages in --pages '{spec}'.")
+    return pages
+
+
+def _parse_norm_rect(spec: str, flag_name: str) -> Tuple[float, float, float, float]:
+    """Parse preset name or normalized bottom-left 'rx0,ry0,rx1,ry1' in [0, 1]."""
+    key = spec.strip().lower()
+    if key in _TITLE_BLOCK_PRESETS:
+        return _TITLE_BLOCK_PRESETS[key]
+    parts = [s.strip() for s in spec.split(",")]
+    if len(parts) != 4:
+        raise ValueError(
+            f"{flag_name} must be 'rx0,ry0,rx1,ry1' (normalized 0..1 bottom-left coords)"
+            + (f" or a preset ({', '.join(_TITLE_BLOCK_PRESETS)})." if flag_name == "--title-block" else ".")
+        )
+    try:
+        vals = tuple(float(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {flag_name} value '{spec}'.") from exc
+    rx0, ry0, rx1, ry1 = vals
+    if not all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in vals) or rx1 <= rx0 or ry1 <= ry0:
+        raise ValueError(f"{flag_name} requires 0 <= rx0 < rx1 <= 1 and 0 <= ry0 < ry1 <= 1 (got '{spec}').")
+    return (rx0, ry0, rx1, ry1)
+
+
+def _norm_rect_to_clip(page_rect, norm_rect: Tuple[float, float, float, float]):
+    """Convert normalized bottom-left [rx0, ry0, rx1, ry1] to a PyMuPDF display clip Rect."""
+    pymupdf = _require_pymupdf()
+    rx0, ry0, rx1, ry1 = norm_rect
+    w = float(page_rect.width)
+    h = float(page_rect.height)
+    return pymupdf.Rect(
+        float(page_rect.x0) + rx0 * w,
+        float(page_rect.y1) - ry1 * h,
+        float(page_rect.x0) + rx1 * w,
+        float(page_rect.y1) - ry0 * h,
+    )
+
+
+def _nearest_arch_scale(in_per_ft: float) -> Tuple[str, float]:
+    best_label, best_val = min(_STANDARD_ARCH_SCALES, key=lambda item: abs(item[1] - in_per_ft))
+    pct_diff = ((in_per_ft - best_val) / best_val) * 100.0
+    return best_label, pct_diff
+
+
+def _write_contact_sheets(
+    doc,
+    page_nums: Sequence[int],
+    out_path: Path,
+    norm_rect: Tuple[float, float, float, float],
+    *,
+    cols: int = 6,
+    max_per_sheet: int = 36,
+    tile_dpi: int = 60,
+) -> List[Path]:
+    """Composite labeled title-block crops into one or more contact-sheet PNGs."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError as exc:
+        raise SystemExit("Pillow is required for --contact-sheet (installed with matplotlib).") from exc
+
+    pymupdf = _require_pymupdf()
+    cols = max(1, int(cols))
+    max_per_sheet = max(1, int(max_per_sheet))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    chunks = [list(page_nums[i : i + max_per_sheet]) for i in range(0, len(page_nums), max_per_sheet)]
+    written: List[Path] = []
+
+    for c_idx, chunk in enumerate(chunks, start=1):
+        tiles = []
+        for pno in chunk:
+            page = doc[pno - 1]
+            clip = _norm_rect_to_clip(page.rect, norm_rect)
+            pix = page.get_pixmap(dpi=tile_dpi, clip=clip, colorspace=pymupdf.csRGB, alpha=False)
+            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            draw = ImageDraw.Draw(img)
+            label = f"p{pno}"
+            box_w = max(36, 9 * len(label) + 10)
+            draw.rectangle([0, 0, box_w, 20], fill="#FDE047")
+            draw.text((5, 4), label, fill="#000000")
+            tiles.append(img)
+
+        tw = max(im.width for im in tiles)
+        th = max(im.height for im in tiles)
+        rows = math.ceil(len(tiles) / cols)
+        sheet = Image.new("RGB", (cols * tw, rows * th), "#FFFFFF")
+        for idx, im in enumerate(tiles):
+            sheet.paste(im, ((idx % cols) * tw, (idx // cols) * th))
+
+        if len(chunks) == 1:
+            dest = out_path
+        else:
+            dest = out_path.with_name(f"{out_path.stem}_p{c_idx:02d}{out_path.suffix or '.png'}")
+        sheet.save(str(dest))
+        written.append(dest)
+    return written
+
+
+def cmd_index(
+    pdf_path: Path,
+    thumbs_dir: Optional[Path],
+    *,
+    pages_spec: Optional[str] = None,
+    contact_sheet: Optional[Path] = None,
+    title_block: str = "bottom-right",
+    cols: int = 6,
+    max_per_sheet: int = 36,
+    tile_dpi: int = 60,
+) -> int:
     pymupdf = _require_pymupdf()
     with pymupdf.open(str(pdf_path)) as doc:
+        try:
+            page_nums = _parse_page_spec(pages_spec, len(doc))
+            norm_rect = _parse_norm_rect(title_block, "--title-block")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+
         if thumbs_dir:
             thumbs_dir.mkdir(parents=True, exist_ok=True)
 
+        raster_count = 0
         print(f"=== PDF Sheet Index: {pdf_path.name} ({len(doc)} pages) ===")
-        for i, page in enumerate(doc, start=1):
+        for i in page_nums:
+            page = doc[i - 1]
             rect = page.rect
             w_in, h_in = rect.width / 72.0, rect.height / 72.0
-            words = page.get_text("text").splitlines()
-            summary = " | ".join(w.strip() for w in words if w.strip())[:140]
+            words = [w.strip() for w in page.get_text("text").splitlines() if w.strip()]
+            if words:
+                summary = " | ".join(words)[:140]
+            else:
+                n_imgs = len(page.get_images(full=False))
+                if n_imgs > 0:
+                    raster_count += 1
+                    summary = f"[raster: {n_imgs} img, 0 text]"
+                else:
+                    summary = "[empty: 0 text, 0 img]"
             print(f"Page {i:3d} ({w_in:4.1f}x{h_in:4.1f} in): {summary}")
             if thumbs_dir:
                 pix = page.get_pixmap(dpi=60, colorspace=pymupdf.csRGB, alpha=False)
@@ -161,6 +335,23 @@ def cmd_index(pdf_path: Path, thumbs_dir: Optional[Path]) -> int:
 
         if thumbs_dir:
             print(f"Saved thumbnails -> {thumbs_dir}")
+        if contact_sheet is not None:
+            sheets = _write_contact_sheets(
+                doc,
+                page_nums,
+                contact_sheet,
+                norm_rect,
+                cols=cols,
+                max_per_sheet=max_per_sheet,
+                tile_dpi=tile_dpi,
+            )
+            for s in sheets:
+                print(f"Saved title-block contact sheet -> {s}")
+        if raster_count > 0 and raster_count >= len(page_nums) * 0.5 and contact_sheet is None:
+            print(
+                f"NOTE: {raster_count}/{len(page_nums)} listed pages are image-only raster scans. "
+                "Re-run with --contact-sheet sheets.png --title-block bottom-right to triage sheet numbers quickly."
+            )
     return 0
 
 
@@ -172,18 +363,24 @@ def cmd_render(
     dpi: int,
     grid_step_ft: float,
     crop_str: Optional[str] = None,
+    crop_norm_str: Optional[str] = None,
 ) -> int:
     if scale_in_per_ft <= 0 or grid_step_ft <= 0:
         raise SystemExit("--scale-in-per-ft and --grid-ft must be positive.")
     if dpi <= 0:
         raise SystemExit("--dpi must be positive.")
+    if crop_str is not None and crop_norm_str is not None:
+        raise SystemExit("Pass either --crop or --crop-norm, not both.")
 
     crop_ft: Optional[Tuple[float, float, float, float]] = None
-    if crop_str is not None:
-        try:
+    crop_norm: Optional[Tuple[float, float, float, float]] = None
+    try:
+        if crop_str is not None:
             crop_ft = _parse_crop_ft(crop_str)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
+        if crop_norm_str is not None:
+            crop_norm = _parse_norm_rect(crop_norm_str, "--crop-norm")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     pymupdf = _require_pymupdf()
     with pymupdf.open(str(pdf_path)) as doc:
@@ -198,15 +395,31 @@ def cmd_render(
                 clip = _crop_ft_to_clip_rect(page_rect, crop_ft, scale_in_per_ft)
             except ValueError as exc:
                 raise SystemExit(str(exc)) from exc
+        elif crop_norm is not None:
+            clip = _norm_rect_to_clip(page_rect, crop_norm)
 
-        pix = page.get_pixmap(dpi=dpi, clip=clip, colorspace=pymupdf.csRGB, alpha=False)
-        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
-        x0_ft, x1_ft, y0_ft, y1_ft = _pixmap_extent_ft(page_rect, pix, dpi, scale_in_per_ft)
-
-        # Size the figure from actual pixmap dimensions so cropped renders keep crisp detail
-        # (capped at 6000 px on the long plot edge to stay memory-safe on huge Arch E sheets).
-        out_dpi = 150
+        # Memory guard: pre-cap DPI for uncropped full-page renders exceeding 6000 px.
         max_plot_px = 6000
+        eff_dpi = float(dpi)
+        if clip is None:
+            est_long_px = max(float(page_rect.width), float(page_rect.height)) / 72.0 * eff_dpi
+            if est_long_px > max_plot_px:
+                eff_dpi = max(36.0, eff_dpi * (max_plot_px / est_long_px))
+                print(
+                    f"NOTE: Capping full-page render DPI {dpi} -> {eff_dpi:.1f} to stay within {max_plot_px} px.",
+                    file=sys.stderr,
+                )
+
+        pix = page.get_pixmap(dpi=int(round(eff_dpi)), clip=clip, colorspace=pymupdf.csRGB, alpha=False)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        x0_ft, x1_ft, y0_ft, y1_ft = _pixmap_extent_ft(page_rect, pix, int(round(eff_dpi)), scale_in_per_ft)
+
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        out_dpi = 150
         scale_px = min(1.0, max_plot_px / max(pix.width, pix.height, 1))
         plot_w_in = max(pix.width * scale_px / out_dpi, 6.0)
         plot_h_in = max(pix.height * scale_px / out_dpi, 4.5)
@@ -220,7 +433,7 @@ def cmd_render(
         ax.grid(True, color="#0EA5E9", linestyle="--", linewidth=0.5, alpha=0.55)
         ax.set_xlabel("X (ft)")
         ax.set_ylabel("Y (ft)")
-        crop_tag = f" | crop [{x0_ft:.1f}, {y0_ft:.1f}]–[{x1_ft:.1f}, {y1_ft:.1f}] ft" if crop_ft else ""
+        crop_tag = f" | crop [{x0_ft:.1f}, {y0_ft:.1f}]–[{x1_ft:.1f}, {y1_ft:.1f}] ft" if clip is not None else ""
         ax.set_title(f"{pdf_path.name} — Page {page_num} (scale {scale_in_per_ft}\" = 1'-0\"{crop_tag})")
 
         out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -348,13 +561,69 @@ def cmd_text(
     return 0
 
 
-def cmd_calibrate(pdf_pts: float, known_ft: float) -> int:
-    if known_ft <= 0 or pdf_pts <= 0:
-        raise SystemExit("Both --pdf-pts and --known-ft must be positive.")
+def cmd_calibrate(
+    pdf_pts: Optional[float] = None,
+    known_ft: Optional[float] = None,
+    *,
+    x_pts: Optional[float] = None,
+    x_ft: Optional[float] = None,
+    y_pts: Optional[float] = None,
+    y_ft: Optional[float] = None,
+    nominal_in_per_ft: Optional[float] = None,
+    skew_deg: Optional[float] = None,
+    span_ft: float = 100.0,
+) -> int:
+    dual_any = any(v is not None for v in (x_pts, x_ft, y_pts, y_ft))
+    if dual_any:
+        if any(v is None or v <= 0 for v in (x_pts, x_ft, y_pts, y_ft)):
+            raise SystemExit("Dual-axis mode requires positive --x-pts, --x-ft, --y-pts, and --y-ft.")
+        px = float(x_pts) / float(x_ft)
+        py = float(y_pts) / float(y_ft)
+        ix = px / 72.0
+        iy = py / 72.0
+        nx_label, nx_pct = _nearest_arch_scale(ix)
+        ny_label, ny_pct = _nearest_arch_scale(iy)
+        disagree_pct = abs(px - py) / max(px, py) * 100.0
+        span_err_ft = span_ft * (disagree_pct / 100.0)
+        print(f"X axis: {px:.4f} pt/ft | {ix:.6f} in/ft (nearest {nx_label}, {nx_pct:+.2f}%)")
+        print(f"Y axis: {py:.4f} pt/ft | {iy:.6f} in/ft (nearest {ny_label}, {ny_pct:+.2f}%)")
+        if nominal_in_per_ft is not None and nominal_in_per_ft > 0:
+            sx_pct = (ix / nominal_in_per_ft - 1.0) * 100.0
+            sy_pct = (iy / nominal_in_per_ft - 1.0) * 100.0
+            print(f"Vs nominal {nominal_in_per_ft:.4f} in/ft: X {sx_pct:+.2f}%, Y {sy_pct:+.2f}%")
+        print(
+            f"Perpendicular disagreement: {disagree_pct:.2f}% "
+            f"(~{span_err_ft:.2f} ft / {span_err_ft * 12.0:.1f} in over {span_ft:.0f} ft)"
+        )
+        if skew_deg is not None:
+            elev_err_ft = span_ft * math.tan(math.radians(abs(skew_deg)))
+            print(
+                f"Scan skew ({skew_deg:.2f} deg): ~{elev_err_ft:.2f} ft "
+                f"({elev_err_ft * 12.0:.1f} in) apparent drift over {span_ft:.0f} ft"
+            )
+        if disagree_pct > 3.0:
+            print("ERROR: X/Y scales disagree by >3.0% — stop and verify reference dimensions.")
+            return 1
+        if disagree_pct > 0.5:
+            print("WARN: X/Y scales disagree by >0.5% — apply separate X/Y scale factors on large spans.")
+        return 0
+
+    if known_ft is None or pdf_pts is None or known_ft <= 0 or pdf_pts <= 0:
+        raise SystemExit("Pass positive --pdf-pts and --known-ft (or --x-pts/--x-ft/--y-pts/--y-ft).")
     pts_per_ft = pdf_pts / known_ft
     in_per_ft = pts_per_ft / 72.0
+    near_label, near_pct = _nearest_arch_scale(in_per_ft)
     print(f"Points per foot: {pts_per_ft:.4f} pt/ft")
-    print(f"Inches per foot: {in_per_ft:.6f} in/ft  (1/{1.0 / in_per_ft:.2f}\" = 1'-0\")")
+    print(f"Inches per foot: {in_per_ft:.6f} in/ft  (nearest standard {near_label}, {near_pct:+.2f}%)")
+    if nominal_in_per_ft is not None and nominal_in_per_ft > 0:
+        s_pct = (in_per_ft / nominal_in_per_ft - 1.0) * 100.0
+        print(f"Vs nominal {nominal_in_per_ft:.4f} in/ft: {s_pct:+.2f}%")
+    if skew_deg is not None:
+        elev_err_ft = span_ft * math.tan(math.radians(abs(skew_deg)))
+        print(
+            f"Scan skew ({skew_deg:.2f} deg): ~{elev_err_ft:.2f} ft "
+            f"({elev_err_ft * 12.0:.1f} in) apparent drift over {span_ft:.0f} ft"
+        )
     return 0
 
 
@@ -362,9 +631,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect and measure architectural PDF drawing sets.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_idx = sub.add_parser("index", help="List PDF sheets and optionally save thumbnails")
+    p_idx = sub.add_parser("index", help="List PDF sheets and optionally save thumbnails or title-block contact sheets")
     p_idx.add_argument("pdf", help="Path to PDF drawing set")
     p_idx.add_argument("--thumbs", help="Directory to write thumbnail PNGs")
+    p_idx.add_argument("--pages", help="1-based page subset, e.g. '1-5,40-55,71'")
+    p_idx.add_argument("--contact-sheet", help="Output PNG path for labeled title-block contact sheet (auto-paginates)")
+    p_idx.add_argument(
+        "--title-block",
+        default="bottom-right",
+        help="Title-block crop preset (bottom-right, bottom-left, top-right, top-left) or normalized rx0,ry0,rx1,ry1",
+    )
+    p_idx.add_argument("--cols", type=int, default=6, help="Columns per contact sheet (default 6)")
+    p_idx.add_argument("--max-per-sheet", type=int, default=36, help="Max tiles per contact sheet page (default 36)")
+    p_idx.add_argument("--tile-dpi", type=int, default=60, help="DPI for contact-sheet title-block crops (default 60)")
 
     p_ren = sub.add_parser("render", help="Render a PDF page (or cropped region) with a calibrated feet ruler grid")
     p_ren.add_argument("pdf", help="Path to PDF drawing set")
@@ -374,6 +653,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ren.add_argument("--dpi", type=int, default=200, help="Render DPI (default 200)")
     p_ren.add_argument("--grid-ft", type=float, default=10.0, help="Ruler grid spacing in feet (default 10)")
     p_ren.add_argument("--crop", help="Optional crop window in sheet feet: x0,y0,x1,y1 (bottom-left origin)")
+    p_ren.add_argument("--crop-norm", help="Optional normalized crop window (0..1 bottom-left): rx0,ry0,rx1,ry1")
 
     p_vec = sub.add_parser("vectors", help="Extract vector line/rect/quad segments in feet")
     p_vec.add_argument("pdf", help="Path to PDF drawing set")
@@ -387,13 +667,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_txt.add_argument("--scale-in-per-ft", type=float, default=0.125, help="Scale in inches per foot")
     p_txt.add_argument("--pattern", help="Case-insensitive regex filter (e.g. 'CLG|AFF|EL\\.|TOS|STAGE')")
 
-    p_cal = sub.add_parser("calibrate", help="Compute scale from a measured PDF distance and known dimension")
-    p_cal.add_argument("--pdf-pts", type=float, required=True, help="Measured distance in PDF points (1/72 in)")
-    p_cal.add_argument("--known-ft", type=float, required=True, help="Known architectural dimension in feet")
+    p_cal = sub.add_parser("calibrate", help="Compute single- or dual-axis scale from measured PDF distances")
+    p_cal.add_argument("--pdf-pts", type=float, help="Measured distance in PDF points (1/72 in) for single-axis mode")
+    p_cal.add_argument("--known-ft", type=float, help="Known architectural dimension in feet for single-axis mode")
+    p_cal.add_argument("--x-pts", type=float, help="Measured X-axis distance in PDF points (dual-axis mode)")
+    p_cal.add_argument("--x-ft", type=float, help="Known X-axis architectural dimension in feet")
+    p_cal.add_argument("--y-pts", type=float, help="Measured Y-axis distance in PDF points (dual-axis mode)")
+    p_cal.add_argument("--y-ft", type=float, help="Known Y-axis architectural dimension in feet")
+    p_cal.add_argument("--nominal-in-per-ft", type=float, help="Nominal sheet scale (in/ft) to report scan shrink %")
+    p_cal.add_argument("--skew-deg", type=float, help="Measured scan skew angle in degrees to report drift")
+    p_cal.add_argument("--span-ft", type=float, default=100.0, help="Room span in feet for error projection (default 100)")
 
     args = parser.parse_args(argv)
     if args.cmd == "index":
-        return cmd_index(Path(args.pdf), Path(args.thumbs) if args.thumbs else None)
+        return cmd_index(
+            Path(args.pdf),
+            Path(args.thumbs) if args.thumbs else None,
+            pages_spec=args.pages,
+            contact_sheet=Path(args.contact_sheet) if args.contact_sheet else None,
+            title_block=args.title_block,
+            cols=args.cols,
+            max_per_sheet=args.max_per_sheet,
+            tile_dpi=args.tile_dpi,
+        )
     if args.cmd == "render":
         return cmd_render(
             Path(args.pdf),
@@ -403,13 +699,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.dpi,
             args.grid_ft,
             crop_str=args.crop,
+            crop_norm_str=args.crop_norm,
         )
     if args.cmd == "vectors":
         return cmd_vectors(Path(args.pdf), args.page, args.scale_in_per_ft, args.min_len_ft)
     if args.cmd == "text":
         return cmd_text(Path(args.pdf), args.page, args.scale_in_per_ft, args.pattern)
     if args.cmd == "calibrate":
-        return cmd_calibrate(args.pdf_pts, args.known_ft)
+        return cmd_calibrate(
+            args.pdf_pts,
+            args.known_ft,
+            x_pts=args.x_pts,
+            x_ft=args.x_ft,
+            y_pts=args.y_pts,
+            y_ft=args.y_ft,
+            nominal_in_per_ft=args.nominal_in_per_ft,
+            skew_deg=args.skew_deg,
+            span_ft=args.span_ft,
+        )
     return 1
 
 
