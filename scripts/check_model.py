@@ -1676,8 +1676,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Validate an EASE 5 room model (DXF/DWG) and render 4-view PNG + interactive HTML previews.")
     parser.add_argument("model", help="Path to .dxf or .dwg room model")
     parser.add_argument("--preview", help="Output path for 4-view preview PNG (default: <model>_preview.png unless --json)")
-    parser.add_argument("--no-preview", action="store_true", help="Skip rendering both preview PNG and HTML viewer")
-    parser.add_argument("--html", nargs="?", const="", default=None, help="Output path for interactive 3D HTML viewer (default: <model>_viewer.html unless --json/--no-preview/--no-html)")
+    parser.add_argument("--no-preview", action="store_true", help="Skip rendering default preview PNG and HTML viewer (explicit --html still writes HTML)")
+    parser.add_argument("--html", metavar="PATH", default=None, help="Output path for interactive 3D HTML viewer (default: <model>_viewer.html unless --json/--no-preview/--no-html)")
     parser.add_argument("--no-html", action="store_true", help="Skip rendering the interactive HTML viewer")
     parser.add_argument("--outdoor", action="store_true", help="Allow open shell (for outdoor venues/stadiums)")
     parser.add_argument("--diff", metavar="BASELINE", help="Compare against a baseline .dxf or .dwg revision")
@@ -1689,6 +1689,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     model_path = Path(args.model)
+    if not model_path.is_file():
+        parser.error(f"Model file not found: {model_path}")
     baseline_path: Optional[Path] = None
     if args.diff:
         baseline_path = Path(args.diff)
@@ -1709,21 +1711,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 parser.error("--expect-file must contain a JSON object mapping dimension keys to numbers.")
             expected_dims.update(_normalize_expected_dims(loaded))
         if args.expect:
-            cli_dims = _parse_expect_spec(args.expect)
-            combined = dict(expected_dims)
-            combined.update(cli_dims)
-            expected_dims = _normalize_expected_dims(combined)
+            cli_dims = _normalize_expected_dims(_parse_expect_spec(args.expect))
+            expected_dims.update(cli_dims)
     except (ValueError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
 
     # Flag precedence matrix:
     # Default: PNG=Yes, HTML=Yes
-    # --no-preview: PNG=No, HTML=No
+    # --no-preview: PNG=No, HTML=No (unless explicit --html PATH)
     # --no-html: PNG=Yes, HTML=No
     # --json: PNG=No, HTML=No (unless explicit --preview / --html)
     if args.no_preview:
         preview = None
-        html_out = None
+        html_out = None if args.no_html or args.html is None else Path(args.html)
     else:
         if args.preview:
             preview = Path(args.preview)

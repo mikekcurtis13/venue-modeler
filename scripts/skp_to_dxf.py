@@ -289,12 +289,18 @@ def convert_skp_via_api(skp_path: Path, out_dxf: Path) -> int:
                                 or lib.SUMeshHelperGetVertexIndices(mesh, nt.value * 3, idx, ctypes.byref(got_i)) != 0
                             ):
                                 continue
-                            for t in range(nt.value):
+                            n_tris = min(nt.value, got_i.value // 3)
+                            n_verts = got_v.value
+                            flip_winding = float(np.linalg.det(xform[:3, :3])) < 0.0
+                            for t in range(n_tris):
                                 a, b, c = idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]
+                                if a >= n_verts or b >= n_verts or c >= n_verts:
+                                    continue
                                 pa = _apply_mat(xform, (pts[a].x, pts[a].y, pts[a].z))
                                 pb = _apply_mat(xform, (pts[b].x, pts[b].y, pts[b].z))
                                 pc = _apply_mat(xform, (pts[c].x, pts[c].y, pts[c].z))
-                                msp.add_3dface([pa, pb, pc, pc], dxfattribs={"layer": "SKETCHUP"})
+                                tri_pts = [pa, pc, pb, pb] if flip_winding else [pa, pb, pc, pc]
+                                msp.add_3dface(tri_pts, dxfattribs={"layer": "SKETCHUP"})
                                 written += 1
                         finally:
                             lib.SUMeshHelperRelease(ctypes.byref(mesh))
@@ -353,23 +359,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Convert SketchUp (.skp) or Wavefront (.obj) to raw DXF.")
     parser.add_argument("input", help="Input .skp or .obj file")
     parser.add_argument("output", help="Output .dxf file (then run merge_coplanar.py)")
-    parser.add_argument("--obj-units", choices=["in", "ft", "m"], default="in", help="Units of .obj file (default: in)")
+    parser.add_argument(
+        "--obj-units",
+        choices=["in", "ft", "m", "cm", "mm"],
+        default="in",
+        help="Units of .obj file (default: in)",
+    )
     args = parser.parse_args(argv)
 
     src = Path(args.input)
     out = Path(args.output)
+    if not src.is_file():
+        print(f"ERROR: Input file not found: {src}", file=sys.stderr)
+        return 1
     ext = src.suffix.lower()
-    if ext == ".obj":
-        scale = {"in": 1.0, "ft": 12.0, "m": 39.37007874015748}[args.obj_units]
-        n = convert_obj_to_dxf(src, out, scale_to_in=scale)
-        print(f"Converted {n} triangles from {src.name} -> {out}")
-        print(f"Next step: python scripts/merge_coplanar.py {out} clean_room.dwg")
-        return 0
-    if ext == ".skp":
-        n = convert_skp_via_api(src, out)
-        print(f"Converted {n} triangles from {src.name} -> {out}")
-        print(f"Next step: python scripts/merge_coplanar.py {out} clean_room.dwg")
-        return 0
+    try:
+        if ext == ".obj":
+            scale = {
+                "in": 1.0,
+                "ft": 12.0,
+                "m": 39.37007874015748,
+                "cm": 0.3937007874015748,
+                "mm": 0.03937007874015748,
+            }[args.obj_units]
+            n = convert_obj_to_dxf(src, out, scale_to_in=scale)
+            print(f"Converted {n} triangles from {src.name} -> {out}")
+            print(f"Next step: python scripts/merge_coplanar.py {out} clean_room.dwg")
+            return 0
+        if ext == ".skp":
+            n = convert_skp_via_api(src, out)
+            print(f"Converted {n} triangles from {src.name} -> {out}")
+            print(f"Next step: python scripts/merge_coplanar.py {out} clean_room.dwg")
+            return 0
+    except (RuntimeError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(f"Unsupported input extension '{ext}'. Expected .skp or .obj.", file=sys.stderr)
     return 1
 

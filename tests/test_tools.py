@@ -174,3 +174,75 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
     assert "Could not find ease_cad.py" in res_fail.stderr
     assert "EASE_SKILL_DIR" in res_fail.stderr
     assert "Traceback" not in res_fail.stderr
+
+
+def test_toolkit_cli_validation_and_edge_cases(tmp_path: Path, capsys):
+    """Cover inspect_cad survey --units / mirrored TEXT, merge_coplanar layer-map, skp_to_dxf, check_model CLI."""
+    import json
+    import pytest
+    from check_model import main as check_model_main
+    from ease_cad import RoomModel
+    from inspect_cad import main as inspect_main
+    from merge_coplanar import _parse_layer_map
+    from skp_to_dxf import main as skp_main
+
+    # 1. inspect_cad: survey --units + mirrored TEXT WCS + invalid regex caught cleanly
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 0  # unitless
+    msp = doc.modelspace()
+    msp.add_line((0, 0), (10, 0), dxfattribs={"layer": "A-WALL"})
+    msp.add_text("CLG 18FT", dxfattribs={"layer": "A-ANNO", "insert": (10, 5, 0), "extrusion": (0, 0, -1)})
+    dxf_in = tmp_path / "plan.dxf"
+    doc.saveas(str(dxf_in))
+
+    assert inspect_main(["survey", str(dxf_in), "--units", "ft"]) == 0
+    out_survey = capsys.readouterr().out
+    assert "X [0.00, 10.00]" in out_survey
+
+    assert inspect_main(["text", str(dxf_in), "--units", "ft", "--pattern", "CLG"]) == 0
+    out_text = capsys.readouterr().out
+    assert "(-10.00, 5.00)" in out_text
+
+    with pytest.raises(SystemExit):
+        inspect_main(["text", str(dxf_in), "--pattern", "[invalid"])
+
+    # 2. merge_coplanar: missing JSON layer map & empty RHS must raise ValueError
+    with pytest.raises(ValueError, match="not found"):
+        _parse_layer_map(str(tmp_path / "missing.json"))
+    with pytest.raises(ValueError, match="non-empty"):
+        _parse_layer_map("Wall=")
+    assert _parse_layer_map("Wall=WALLS,Roof=CEILING") == {"Wall": "WALLS", "Roof": "CEILING"}
+
+    # 3. skp_to_dxf: clean error on missing file and cm/mm --obj-units support
+    assert skp_main([str(tmp_path / "nope.obj"), str(tmp_path / "out.dxf")]) == 1
+    obj_cm = tmp_path / "tri.obj"
+    obj_cm.write_text("v 0 0 0\nv 100 0 0\nv 0 100 0\nf 1 2 3\n", encoding="utf-8")
+    assert skp_main([str(obj_cm), str(tmp_path / "tri.dxf"), "--obj-units", "cm"]) == 0
+
+    # 4. check_model CLI: --no-preview --html writes HTML-only, and --expect-file alias override works
+    m = RoomModel(units="ft")
+    o = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(o, z=0.0)
+    m.ceiling(o, z=12.0)
+    m.walls_around(o, z_bottom=0.0, z_top=12.0)
+    m.prism([(-5, 0), (5, 0), (5, 10), (-5, 10)], z_bottom=0.0, z_top=3.0, layer="STAGE", skip_sides=[2])
+    room_p = tmp_path / "cli_room.dxf"
+    m.save_dxf(room_p)
+
+    ef = tmp_path / "exp.json"
+    ef.write_text(json.dumps({"stage_top": 99.0}), encoding="utf-8")
+    html_only = tmp_path / "only.html"
+    rc = check_model_main([
+        "--no-preview",
+        "--html", str(html_only),
+        "--expect-file", str(ef),
+        "--expect", "stage_height=3.0",
+        str(room_p),
+    ])
+    assert rc == 0
+    assert html_only.is_file()
+    assert not (tmp_path / "cli_room_preview.png").exists()
+    html_text = html_only.read_text(encoding="utf-8")
+    assert "cam.pitch = 0.05;" in html_text
+    assert 'unitMode === "m" ? " (" + d.toFixed(2) + " ft)"' in html_text
+
