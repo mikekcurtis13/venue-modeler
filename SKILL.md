@@ -31,7 +31,7 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 - **Optional:**
   - `pymupdf` (`pip install pymupdf`) — required for `scripts/pdf_tools.py`
   - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with `ODA_FILE_CONVERTER`. To avoid desktop GUI popups on macOS, deploy [`deploy/oda-railway/`](deploy/oda-railway/) to your own private Railway/Docker instance and configure it via `python scripts/setup_config.py --oda-url <url> --oda-token <token>` (check with `--check-oda`). Set `ODA_MODE=remote|local|auto` to control backend selection, or `ODA_CONVERTER_URL=""` to explicitly disable remote ODA — see [`references/self-host-oda.md`](references/self-host-oda.md). Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
-- If installed via `pip install -e .` (recommended), use the unified CLI **`venue-modeler <command>`** (`setup`, `check`, `export`, `view`, `inspect`, `merge`, `pdf`, `skp`, `xld`) from any project directory and import `from venue_modeler import RoomModel`.
+- If installed via `pip install -e .` (recommended), use the unified CLI **`venue-modeler <command>`** (`setup`, `check`, `export`, `view`, `inspect`, `merge`, `transform`, `pdf`, `skp`, `xld`) from any project directory and import `from venue_modeler import RoomModel`.
 - When running directly from a cloned skill directory without `pip install -e .`, invoke `<skill_dir>/scripts/<tool>.py` (where `<skill_dir>` is the installed skill folder, e.g. `~/.claude/skills/venue-modeler` or `~/.agents/skills/venue-modeler`). If stored elsewhere, set `EASE_SKILL_DIR` to its `scripts` folder.
 
 ---
@@ -196,7 +196,7 @@ Once `check_model` passes on the canonical `.dxf` and the interactive 3D HTML vi
    - **Sanity Receipt:** Overall footprint (width × depth), house vs. stage depth, floor/stage/ceiling heights, enclosed volume, and QA status.
    - **Layer Breakdown & `[ASSUMED]` Dimensions:** List each layer's face count and explicitly flag any assumed, interpolated, or single-reference measurements.
 2. Ask the user to confirm: *"Does the 3D geometry and dimension summary look right to proceed with final `.dwg` conversion, requested platform exports, and `MODEL NOTES.txt` — or would you like any adjustments first?"*
-3. If the user requests changes, edit `build_ease_model.py`, re-run `venue-modeler check` (with `--diff` against the previous revision), refresh the browser viewer, and re-confirm.
+3. If the user requests changes, edit `build_ease_model.py` (or adjust origin/orientation losslessly with `venue-modeler transform`), re-run `venue-modeler check` (with `--diff` against the previous revision), refresh the browser viewer, and re-confirm.
 
 > **One-shot / non-interactive escape hatch:** Skip this pause and proceed straight to Step 7 when the user explicitly requests non-interactive delivery (e.g., *"build and export everything"*, *"skip confirmation"*, or automated/batch workflows).
 
@@ -266,6 +266,7 @@ venue-modeler xld calibrate cal.xld --speaker "<Exact GLL Display Name>"
 | `scripts/export_model.py` | Format-first quad-preserving exporter (`ease5`, `dxf-3dface`, `obj`, `dae`, `universal`, `underlay`; optional triangulated `dxf-polyface`) plus platform presets (`fulcrum`, `jbl`, `mapp3d`, `coda`, `ease-focus-3`). |
 | `scripts/setup_config.py` | Manages first-run default units (`ft`/`m`) and export targets (`~/.config/venue-modeler/config.json` + optional `.venue-modeler.json` override). |
 | `scripts/merge_coplanar.py` | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
+| `scripts/transform_model.py` | Losslessly shifts origin (`--origin`, `--translate`, `--origin-preset center-floor\|downstage-center\|min-z`), rotates around Z (`--rotate-z`), mirrors/flips axes (`--mirror-x`, `--mirror-y`, `--swap-xy`, `--flip-normals`) while preserving polyface topology & inward normals, and optionally syncs `.xld` speaker files (`--xld` / `--xld-out`). |
 | `scripts/inspect_cad.py` | Surveys client DWGs/DXFs, renders coordinate-grid plots, dumps wall line coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
 | `scripts/pdf_tools.py` | Indexes PDF drawing sets (raster detection + paginated `--contact-sheet` title-block crops), renders full sheets or `--crop` / `--crop-norm` regions with calibrated feet rulers, extracts vector lines and `text` callouts, and performs single/dual-axis `calibrate` with skew projection. |
 | `scripts/skp_to_dxf.py` | Converts SketchUp `.skp` (via SketchUp C API) or exported `.obj` meshes into raw DXF ready for `merge_coplanar.py`. |
