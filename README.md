@@ -1,6 +1,17 @@
 # Venue Modeler Skill
 
+[![CI](https://github.com/mikekcurtis13/venue-modeler/actions/workflows/ci.yml/badge.svg)](https://github.com/mikekcurtis13/venue-modeler/actions/workflows/ci.yml)
+[![Live 3D Viewer Demo](https://img.shields.io/badge/Live_3D_Viewer-Open_Interactive_Demo-2563EB?logo=webgl&logoColor=white)](https://mikekcurtis13.github.io/venue-modeler/)
+
 An open-source **Agent Skill** and Python toolkit for turning architectural drawings, PDFs, scans, site photos, SketchUp models, civil drawings, USGS lidar, or EASE Focus projects into clean canonical 3D room models (`.dwg` / `.dxf`) for **AFMG EASE 5** — with an offline **interactive 3D HTML viewer**, self-checking control dimensions, multi-target export (**Fulcrum One, MAPP 3D, JBL Venue Synthesis, CODA Audio, Universal / SketchUp, EASE Focus 3**), and bidirectional **`.xld`** loudspeaker tooling.
+
+## Live Interactive 3D Viewer Demo
+
+**Workflow:** `Architectural Drawings / PDF` → **`Verify in 3D Browser First`** → `Final EASE 5 .dwg & Multi-Platform Exports`
+
+[![Interactive 3D Viewer Preview — Click to launch live WebGL demo](https://mikekcurtis13.github.io/venue-modeler/preview.png)](https://mikekcurtis13.github.io/venue-modeler/)
+
+> **[Launch the Live Interactive 3D Viewer →](https://mikekcurtis13.github.io/venue-modeler/)** *(auto-built from [`examples/build_example_room.py`](examples/build_example_room.py) — orbit & camera presets, layer toggles, X-ray opacity, inward normal arrows, click-to-measure tape tool in `ft-in`/`m`, and QA Sanity Receipt, zero external CDN dependencies).*
 
 ## Quick Install (Paste into Your AI Agent)
 
