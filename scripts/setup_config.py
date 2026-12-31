@@ -1,12 +1,13 @@
-"""User preferences manager for acoustic-venue-model (stdlib-only).
+"""User preferences manager for venue-modeler (stdlib-only).
 
-Stores global defaults at ``~/.config/acoustic-venue-model/config.json``
-(respecting ``ACOUSTIC_VENUE_CONFIG`` and ``XDG_CONFIG_HOME``) and supports
-optional project-level overrides in ``.acoustic-venue-model.json``.
+Stores global defaults at ``~/.config/venue-modeler/config.json``
+(respecting ``VENUE_MODELER_CONFIG``, legacy ``ACOUSTIC_VENUE_CONFIG``, and
+``XDG_CONFIG_HOME``) and supports optional project-level overrides in
+``.venue-modeler.json``.
 
 Effective preference precedence:
   1. Explicit CLI flags / function arguments (always win)
-  2. Nearest ancestor ``.acoustic-venue-model.json``
+  2. Nearest ancestor ``.venue-modeler.json``
   3. Global ``config.json``
   4. Built-in defaults (``units="ft"``, ``default_targets=["ease5"]``)
 """
@@ -24,7 +25,7 @@ SCHEMA_VERSION = 1
 VALID_UNITS: Tuple[str, ...] = ("ft", "m")
 DEFAULT_UNITS = "ft"
 DEFAULT_TARGETS: Tuple[str, ...] = ("ease5",)
-PROJECT_CONFIG_NAME = ".acoustic-venue-model.json"
+PROJECT_CONFIG_NAME = ".venue-modeler.json"
 
 TARGET_ALIASES: Dict[str, str] = {
     # Primary format targets
@@ -132,17 +133,20 @@ def normalize_targets(targets: Union[str, Sequence[str]]) -> List[str]:
 
 def get_global_config_path() -> Path:
     """Return the global user config path, respecting env overrides."""
-    explicit = os.environ.get("ACOUSTIC_VENUE_CONFIG", "").strip()
+    explicit = (
+        os.environ.get("VENUE_MODELER_CONFIG", "").strip()
+        or os.environ.get("ACOUSTIC_VENUE_CONFIG", "").strip()
+    )
     if explicit:
         return Path(explicit).expanduser()
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if xdg:
-        return Path(xdg).expanduser() / "acoustic-venue-model" / "config.json"
-    return Path.home() / ".config" / "acoustic-venue-model" / "config.json"
+        return Path(xdg).expanduser() / "venue-modeler" / "config.json"
+    return Path.home() / ".config" / "venue-modeler" / "config.json"
 
 
 def find_project_config_path(start_dir: Optional[Union[str, Path]] = None) -> Optional[Path]:
-    """Walk upward from start_dir for the nearest ``.acoustic-venue-model.json``."""
+    """Walk upward from start_dir for the nearest ``.venue-modeler.json``."""
     base = Path(start_dir).expanduser() if start_dir is not None else Path.cwd()
     try:
         resolved = base.resolve()
@@ -214,7 +218,7 @@ def load_config(
 
     proj_path = find_project_config_path(start_dir)
     if proj_path is not None:
-        # Avoid double-counting if ACOUSTIC_VENUE_CONFIG points directly at the project file
+        # Avoid double-counting if VENUE_MODELER_CONFIG points directly at the project file
         try:
             same_file = global_path.is_file() and proj_path.resolve() == global_path.resolve()
         except OSError:
@@ -343,7 +347,7 @@ def reset_config(
 
 def _print_human_config(
     cfg: Dict[str, Any],
-    header: str = "Effective acoustic-venue-model config",
+    header: str = "Effective venue-modeler config",
     *,
     reveal_secrets: bool = False,
 ) -> None:
@@ -364,7 +368,7 @@ def _print_human_config(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Configure default units, export targets, and optional remote ODA converter for acoustic-venue-model."
+        description="Configure default units, export targets, and optional remote ODA converter for venue-modeler."
     )
     parser.add_argument("--units", choices=list(VALID_UNITS), help="Default working/display/export units (ft or m)")
     parser.add_argument(

@@ -1,6 +1,6 @@
 # Headless ODA File Converter on Railway
 
-Silent, private Linux HTTP service wrapping the official **ODA File Converter** `.deb` package so `acoustic-venue-model` can convert `.dxf ↔ .dwg` in the background without popping up desktop GUI windows on macOS.
+Silent, private Linux HTTP service wrapping the official **ODA File Converter** `.deb` package so `venue-modeler` can convert `.dxf ↔ .dwg` in the background without popping up desktop GUI windows on macOS.
 
 > [!IMPORTANT]
 > **Privacy & licensing:** Always deploy a **private instance** with a strong random `ODA_CONVERTER_TOKEN` (`openssl rand -hex 32`). Client CAD files may be under NDA. Review [Open Design Alliance](https://www.opendesign.com/guestfiles/oda_file_converter) licensing terms before hosting a shared instance for a team.
@@ -28,7 +28,7 @@ Silent, private Linux HTTP service wrapping the official **ODA File Converter** 
      --project <project-id> --environment production --service headless-oda \
      --ci -m "Deploy headless ODA File Converter"
    ```
-5. Connect your local CLI (stored in `~/.config/acoustic-venue-model/config.json` with mode `0600`):
+5. Connect your local CLI (stored in `~/.config/venue-modeler/config.json` with mode `0600`):
    ```bash
    python scripts/setup_config.py \
      --oda-url "https://<your-domain>.up.railway.app" \

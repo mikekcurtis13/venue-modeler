@@ -671,15 +671,18 @@ def _oda_env() -> Dict[str, str]:
 
 def _read_oda_config_fallback() -> Tuple[str, str]:
     """Read optional remote ODA URL/token from global config.json (standalone, stdlib-only)."""
-    explicit = os.environ.get("ACOUSTIC_VENUE_CONFIG", "").strip()
+    explicit = (
+        os.environ.get("VENUE_MODELER_CONFIG", "").strip()
+        or os.environ.get("ACOUSTIC_VENUE_CONFIG", "").strip()
+    )
     if explicit:
         cfg_path = Path(explicit).expanduser()
     else:
         xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
         if xdg:
-            cfg_path = Path(xdg).expanduser() / "acoustic-venue-model" / "config.json"
+            cfg_path = Path(xdg).expanduser() / "venue-modeler" / "config.json"
         else:
-            cfg_path = Path.home() / ".config" / "acoustic-venue-model" / "config.json"
+            cfg_path = Path.home() / ".config" / "venue-modeler" / "config.json"
 
     if not cfg_path.is_file():
         return ("", "")

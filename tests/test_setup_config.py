@@ -67,7 +67,7 @@ def test_project_config_override_in_ancestor_directory(tmp_path: Path):
     sub = proj_root / "Working" / "EASE Model"
     sub.mkdir(parents=True)
 
-    proj_cfg = proj_root / ".acoustic-venue-model.json"
+    proj_cfg = proj_root / ".venue-modeler.json"
     proj_cfg.write_text(json.dumps({"units": "m"}) + "\n", encoding="utf-8")
 
     found = find_project_config_path(sub)
@@ -91,7 +91,7 @@ def test_validation_errors_on_invalid_units_targets_and_json(tmp_path: Path):
     with pytest.raises(ValueError, match="At least one default target"):
         save_config(default_targets=" , ")
 
-    bad = tmp_path / ".acoustic-venue-model.json"
+    bad = tmp_path / ".venue-modeler.json"
     bad.write_text("{not valid json", encoding="utf-8")
     with pytest.raises(ValueError, match="Malformed JSON"):
         load_config(start_dir=tmp_path)
@@ -114,12 +114,12 @@ def test_cli_set_show_project_and_reset(tmp_path: Path, monkeypatch: pytest.Monk
     proj_out = json.loads(capsys.readouterr().out)
     assert proj_out["units"] == "ft"
     assert proj_out["default_targets"] == ["ease5", "jbl", "universal"]
-    assert (tmp_path / ".acoustic-venue-model.json").is_file()
+    assert (tmp_path / ".venue-modeler.json").is_file()
 
     assert setup_main(["--project", "--reset", "--json"]) == 0
     reset_proj = json.loads(capsys.readouterr().out)
     assert reset_proj["reset"] is True
-    assert not (tmp_path / ".acoustic-venue-model.json").is_file()
+    assert not (tmp_path / ".venue-modeler.json").is_file()
 
     assert reset_config() is not None
     assert not config_exists(start_dir=tmp_path)

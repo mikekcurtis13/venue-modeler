@@ -17,7 +17,7 @@ This repository includes a ready-to-deploy, zero-binary container package at [`d
 
 ## Client Configuration
 
-Save your private endpoint and bearer token once in `~/.config/acoustic-venue-model/config.json` (written with mode `0600`, masked in `--show` output):
+Save your private endpoint and bearer token once in `~/.config/venue-modeler/config.json` (written with mode `0600`, masked in `--show` output):
 
 ```bash
 python scripts/setup_config.py \
