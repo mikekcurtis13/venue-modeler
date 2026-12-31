@@ -206,9 +206,12 @@ def test_oda_config_permissions_masking_project_guard_and_clear(
     assert out["oda_converter_token"] == "***"
     assert "super-secret-oda-tok" not in json.dumps(out)
 
+    import os
+
     cfg_file = Path(out["global_path"])
-    mode = stat.S_IMODE(cfg_file.stat().st_mode)
-    assert mode == 0o600
+    if os.name != "nt":
+        mode = stat.S_IMODE(cfg_file.stat().st_mode)
+        assert mode == 0o600
 
     # --reveal-secrets exposes raw token when explicitly requested
     assert setup_main(["--show", "--reveal-secrets", "--json"]) == 0

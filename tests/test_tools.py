@@ -119,8 +119,13 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
     build_script = work_dir / "build_ease_model.py"
     build_script.write_text(template, encoding="utf-8")
 
-    clean_env = {k: v for k, v in os.environ.items() if k not in ("EASE_SKILL_DIR", "PYTHONPATH")}
-    clean_env["HOME"] = str(tmp_path / "empty_home")
+    empty_home = str(tmp_path / "empty_home")
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("EASE_SKILL_DIR", "PYTHONPATH", "HOMEDRIVE", "HOMEPATH")
+    }
+    clean_env["HOME"] = empty_home
+    clean_env["USERPROFILE"] = empty_home
 
     # Strip editable-install finders/paths so both cases exercise the template's
     # own discovery logic even when venue-modeler is installed via `pip install -e .`.

@@ -645,12 +645,18 @@ def find_oda_converter() -> Optional[Path]:
             for match in glob.glob(pattern):
                 candidates.append(Path(match))
         candidates.sort(key=_version_sort_key, reverse=True)
+        which = shutil.which("ODAFileConverter")
+        if which:
+            candidates.append(Path(which))
     elif system == "Darwin":
         mac_paths = [
             Path("/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter"),
             Path.home() / "Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter",
         ]
         candidates.extend(p for p in mac_paths if p.is_file())
+        which = shutil.which("ODAFileConverter")
+        if which:
+            candidates.append(Path(which))
     else:
         which = shutil.which("ODAFileConverter")
         if which:
@@ -658,8 +664,17 @@ def find_oda_converter() -> Optional[Path]:
         for p in (Path("/usr/bin/ODAFileConverter"), Path("/usr/local/bin/ODAFileConverter")):
             if p.is_file():
                 candidates.append(p)
-        for match in sorted(glob.glob("/opt/ODAFileConverter*/ODAFileConverter"), reverse=True):
-            candidates.append(Path(match))
+        versioned: List[Path] = []
+        for pattern in (
+            "/usr/bin/ODAFileConverter*/ODAFileConverter",
+            "/opt/ODAFileConverter*/ODAFileConverter",
+        ):
+            for match in glob.glob(pattern):
+                p = Path(match)
+                if p.is_file():
+                    versioned.append(p)
+        versioned.sort(key=_version_sort_key, reverse=True)
+        candidates.extend(versioned)
 
     return candidates[0] if candidates else None
 
