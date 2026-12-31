@@ -183,14 +183,25 @@ venue-modeler check "EASE_Model/Venue_R2.dxf" --diff "EASE_Model/Venue_R1.dxf"
 
 - By default, `check_model.py` writes **both** a 4-view preview PNG (`<model>_preview.png`) and a **self-contained offline interactive 3D HTML viewer** (`<model>_viewer.html`). Use `--no-html` to skip only the HTML, or `--no-preview` to skip both.
 - Fix every `[ERROR]` (units, `3DFACE`s, non-planar faces, overlaps, open edges, flipped normals, and `--expect` dimension mismatches) until it exits `0`. Pass only **independent source-sheet control dimensions** to `--expect` (not values echoed from `build_ease_model.py`). Review the printed **Sanity Receipt** (footprint, house/stage breakdown, heights, volume) and any advisory architectural `[WARN]`s.
-- Also run `venue-modeler check "<model>.dwg" --no-preview` after export to verify the `.dwg` round-trip matches the `.dxf` counts, extents, and volume.
 - Use `--outdoor` for open-air venues (stadiums, amphitheaters).
 - **Open the HTML viewer in the harness browser by default** once `check_model.py` finishes (unless the user passed `--no-html` or `--no-preview`):
   1. Launch `venue-modeler view --serve "<model>_viewer.html"` (or `python <skill_dir>/scripts/viewer_html.py --serve "<model>_viewer.html"`) as a background daemon (serves **only** that single HTML file on `127.0.0.1` with no directory listing and prints `Viewer URL: http://127.0.0.1:<port>/...`).
   2. Open that printed `http://127.0.0.1:<port>/...` URL directly in the **harness's built-in browser** (do not use OS shell `open` / `xdg-open` when a harness browser is available), confirm the 3D canvas and QA badge render, and leave it open so the user can orbit, toggle layers, adjust X-ray opacity, inspect inward normal arrows, and click-measure key dimensions (`ft-in` / `m`).
 
+#### Visual Verification & Sign-Off Gate (Before Final Export)
+Once `check_model` passes on the canonical `.dxf` and the interactive 3D HTML viewer is open, **pause for user visual sign-off before running Step 7** (final ODA `.dwg` conversion, multi-platform `venue-modeler export`, and `MODEL NOTES.txt` packaging):
+
+1. Present a concise review summary containing:
+   - **Browser Preview:** Confirm `_viewer.html` is live (or provide the local path alongside `<model>_preview.png`).
+   - **Sanity Receipt:** Overall footprint (width × depth), house vs. stage depth, floor/stage/ceiling heights, enclosed volume, and QA status.
+   - **Layer Breakdown & `[ASSUMED]` Dimensions:** List each layer's face count and explicitly flag any assumed, interpolated, or single-reference measurements.
+2. Ask the user to confirm: *"Does the 3D geometry and dimension summary look right to proceed with final `.dwg` conversion, requested platform exports, and `MODEL NOTES.txt` — or would you like any adjustments first?"*
+3. If the user requests changes, edit `build_ease_model.py`, re-run `venue-modeler check` (with `--diff` against the previous revision), refresh the browser viewer, and re-confirm.
+
+> **One-shot / non-interactive escape hatch:** Skip this pause and proceed straight to Step 7 when the user explicitly requests non-interactive delivery (e.g., *"build and export everything"*, *"skip confirmation"*, or automated/batch workflows).
+
 ### 7. Deliver & Export to Other Targets
-Place canonical EASE 5 deliverables in the project's EASE model folder:
+After user sign-off (or immediately in one-shot mode), generate the final `.dwg` (if ODA is configured — and verify the `.dwg` round-trip with `venue-modeler check "<model>.dwg" --no-preview` to confirm counts, extents, and volume match the `.dxf`) and place canonical EASE 5 deliverables in the project's EASE model folder:
 - `<Project>_R1.dwg` and `<Project>_R1.dxf`
 - `<Project>_R1_preview.png` and `<Project>_R1_viewer.html`
 - `build_ease_model.py`
