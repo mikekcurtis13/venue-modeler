@@ -134,6 +134,8 @@ def _collect_vertices_by_layer_in(
         pts: List[np.ndarray] = []
         if t == "POLYLINE" and ent.is_poly_face_mesh:
             for v in ent.vertices:
+                if v.is_face_record:
+                    continue
                 if v.is_poly_face_mesh_vertex:
                     loc = v.dxf.location
                     pts.append(np.array([loc.x, loc.y, loc.z], dtype=float) * scale_to_in)
@@ -331,22 +333,23 @@ def transform_model(
             if t == "POLYLINE" and ent.is_poly_face_mesh:
                 polyface_count += 1
                 for v in ent.vertices:
-                    if v.is_poly_face_mesh_vertex:
+                    if v.is_face_record:
+                        if reverse_winding:
+                            raw = [
+                                v.dxf.get("vtx0", 0),
+                                v.dxf.get("vtx1", 0),
+                                v.dxf.get("vtx2", 0),
+                                v.dxf.get("vtx3", 0),
+                            ]
+                            rev = _reverse_face_record(raw)
+                            for idx_slot, attr in enumerate(("vtx0", "vtx1", "vtx2", "vtx3")):
+                                v.dxf.set(attr, rev[idx_slot] if idx_slot < len(rev) else 0)
+                    elif v.is_poly_face_mesh_vertex:
                         loc = v.dxf.location
                         p_in = np.array([loc.x, loc.y, loc.z], dtype=float) * scale_to_in
                         p_new = linear_mat @ (p_in + shift_in)
                         v.dxf.location = (float(p_new[0]), float(p_new[1]), float(p_new[2]))
                         vertex_count += 1
-                    elif v.is_face_record and reverse_winding:
-                        raw = [
-                            v.dxf.get("vtx0", 0),
-                            v.dxf.get("vtx1", 0),
-                            v.dxf.get("vtx2", 0),
-                            v.dxf.get("vtx3", 0),
-                        ]
-                        rev = _reverse_face_record(raw)
-                        for idx_slot, attr in enumerate(("vtx0", "vtx1", "vtx2", "vtx3")):
-                            v.dxf.set(attr, rev[idx_slot] if idx_slot < len(rev) else 0)
             elif t == "3DFACE":
                 face3d_count += 1
                 pts_new: List[Tuple[float, float, float]] = []
@@ -382,9 +385,6 @@ def transform_model(
         want_dwg = out_p.suffix.lower() == ".dwg"
         dxf_out = out_p.with_suffix(".dxf") if want_dwg else (out_p if out_p.suffix.lower() == ".dxf" else Path(f"{out_p}.dxf"))
         dxf_out.parent.mkdir(parents=True, exist_ok=True)
-        # Upgrade legacy DXF versions cleanly if needed while preserving R2018 otherwise
-        if doc.dxfversion < "AC1032":
-            doc.dxfversion = "AC1032"
         doc.saveas(str(dxf_out))
 
         dwg_out: Optional[Path] = None
