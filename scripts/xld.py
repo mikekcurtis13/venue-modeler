@@ -151,7 +151,7 @@ def aim_point_to_angles(
 
 
 def validate_speakers(speakers: Sequence[Speaker]) -> None:
-    """Validate speakers against AFMG .xld rules (ASCII, no quotes, gains <= 0, unique labels)."""
+    """Validate speakers against AFMG .xld rules (ASCII, no quotes/newlines, finite values, gains <= 0, unique labels)."""
     seen_labels = set()
     for idx, sp in enumerate(speakers, start=1):
         if not sp.label or not sp.label.strip():
@@ -170,6 +170,27 @@ def validate_speakers(speakers: Sequence[Speaker]) -> None:
                 raise ValueError(
                     f"Speaker '{sp.label}': {field_name} must not contain quotes ({val!r})."
                 )
+            if "\r" in val or "\n" in val:
+                raise ValueError(
+                    f"Speaker '{sp.label}': {field_name} must not contain newline characters ({val!r})."
+                )
+
+        for num_name, num_val in (
+            ("x_m", sp.x_m),
+            ("y_m", sp.y_m),
+            ("z_m", sp.z_m),
+            ("ver_deg", sp.ver_deg),
+            ("hor_deg", sp.hor_deg),
+            ("rot_deg", sp.rot_deg),
+            ("delay_ms", sp.delay_ms),
+            ("alignment_ms", sp.alignment_ms),
+            ("watts", sp.watts),
+        ):
+            if not math.isfinite(float(num_val)):
+                raise ValueError(f"Speaker '{sp.label}': {num_name} must be finite (got {num_val!r}).")
+
+        if int(sp.phase) not in (0, 180):
+            raise ValueError(f"Speaker '{sp.label}': phase must be 0 or 180 (got {sp.phase!r}).")
 
         key = sp.label.strip()
         if key in seen_labels:
@@ -181,6 +202,10 @@ def validate_speakers(speakers: Sequence[Speaker]) -> None:
                 f"Speaker '{sp.label}': expected 21 third-octave gains, got {len(sp.gains_db)}."
             )
         for band_i, g in enumerate(sp.gains_db):
+            if not math.isfinite(float(g)):
+                raise ValueError(
+                    f"Speaker '{sp.label}': relative gain at {THIRD_OCTAVE_BANDS[band_i]} Hz must be finite (got {g!r})."
+                )
             if g > 1e-6:
                 raise ValueError(
                     f"Speaker '{sp.label}': relative gain at {THIRD_OCTAVE_BANDS[band_i]} Hz "
@@ -243,18 +268,22 @@ def read_xld(path: Union[str, Path]) -> List[Speaker]:
         if not label and not model:
             return
 
-        pos_vals = block.get("position", ["0", "0", "0"])
+        pos_vals = [v.strip() for v in block.get("position", ["0", "0", "0"]) if v.strip() != ""]
+        if len(pos_vals) < 3:
+            raise ValueError(f"Speaker '{label or '?'}': Position requires 3 coordinates, got {pos_vals!r}.")
         x_m = float(pos_vals[0]) * unit_scale_m
         y_m = float(pos_vals[1]) * unit_scale_m
         z_m = float(pos_vals[2]) * unit_scale_m
 
-        ang_vals = block.get("ver/hor/rot", ["0", "0", "0"])
+        ang_vals = [v.strip() for v in block.get("ver/hor/rot", ["0", "0", "0"]) if v.strip() != ""]
+        if len(ang_vals) < 2:
+            raise ValueError(f"Speaker '{label or '?'}': Ver/Hor/Rot requires at least 2 angles, got {ang_vals!r}.")
         ver = float(ang_vals[0])
         hor = float(ang_vals[1])
         rot = float(ang_vals[2]) if len(ang_vals) > 2 else 0.0
 
-        da_vals = block.get("delay/align", ["0", "0"])
-        delay_ms = float(da_vals[0]) + (float(da_vals[1]) / 1000.0 if len(da_vals) > 1 else 0.0)
+        da_vals = [v.strip() for v in block.get("delay/align", ["0", "0"]) if v.strip() != ""]
+        delay_ms = (float(da_vals[0]) if da_vals else 0.0) + (float(da_vals[1]) / 1000.0 if len(da_vals) > 1 else 0.0)
 
         db_vals = block.get("db 1m")
         if db_vals:
@@ -266,8 +295,10 @@ def read_xld(path: Union[str, Path]) -> List[Speaker]:
         else:
             gains = [0.0] * 21
 
-        phase = int(float((block.get("phase") or ["0"])[0]))
-        watts = float((block.get("watts") or ["0"])[0])
+        phase_vals = [v.strip() for v in (block.get("phase") or []) if v.strip() != ""]
+        watts_vals = [v.strip() for v in (block.get("watts") or []) if v.strip() != ""]
+        phase = int(float(phase_vals[0])) if phase_vals else 0
+        watts = float(watts_vals[0]) if watts_vals else 0.0
 
         speakers.append(
             Speaker(
@@ -287,11 +318,14 @@ def read_xld(path: Union[str, Path]) -> List[Speaker]:
             )
         )
 
-    for raw_line in text.splitlines():
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith(";") or stripped.startswith("#"):
             continue
-        row = next(csv.reader(io.StringIO(stripped)))
+        try:
+            row = next(csv.reader(io.StringIO(stripped)), [])
+        except csv.Error as exc:
+            raise ValueError(f"{path}:{line_no}: malformed XLD record: {exc}") from exc
         if not row:
             continue
         key = row[0].strip().lower()
@@ -378,7 +412,15 @@ def read_speakers_csv(csv_path: Union[str, Path]) -> List[Speaker]:
                 y_ft = float(row["y"])
                 z_ft = float(row["z"])
 
-                has_aim = all(row.get(c, "") != "" for c in ("aim_x", "aim_y", "aim_z"))
+                aim_cols = ("aim_x", "aim_y", "aim_z")
+                aim_present = [row.get(c, "") != "" for c in aim_cols]
+                has_aim = all(aim_present)
+                if any(aim_present) and not has_aim:
+                    missing_aim = [c for c, ok in zip(aim_cols, aim_present) if not ok]
+                    raise ValueError(
+                        f"partial aiming coordinates (missing {', '.join(missing_aim)}); "
+                        "provide all three of aim_x, aim_y, aim_z"
+                    )
                 has_ang = any(row.get(c, "") != "" for c in ("ver", "hor"))
 
                 if has_aim:
@@ -586,6 +628,8 @@ def analyze_speakers(
                 "delay_ms": f"{sp.delay_ms:.3f}",
                 "gain_1k_db": f"{sp.gains_db[10]:.2f}",
                 "gains": ";".join(f"{g:.2f}" for g in sp.gains_db),
+                "watts": f"{sp.watts:.2f}",
+                "phase": str(int(sp.phase)),
                 "floor_aim_xy_ft": floor_hit,
                 "inside_room": inside_str,
                 "audience_hit": aud_hit,
@@ -626,43 +670,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_cal.add_argument("--speaker", required=True, help="Exact GLL display name installed in EASE 5")
 
     args = parser.parse_args(argv)
-    _print_calibration_reminder()
+    if args.cmd != "calibrate":
+        _print_calibration_reminder()
 
-    if args.cmd == "write":
-        speakers = read_speakers_csv(args.csv)
-        out = write_xld(speakers, args.output)
-        print(f"Wrote {len(speakers)} loudspeaker(s) -> {out}")
-        return 0
-
-    if args.cmd == "read":
-        speakers = read_xld(args.xld)
-        rows = analyze_speakers(speakers, model_path=args.model)
-        if not rows:
-            print("No loudspeakers found in file.")
+    try:
+        if args.cmd == "write":
+            speakers = read_speakers_csv(args.csv)
+            out = write_xld(speakers, args.output)
+            print(f"Wrote {len(speakers)} loudspeaker(s) -> {out}")
             return 0
-        # Keep console table concise by omitting the 21-band `gains` column (still written to --csv)
-        display_cols = [c for c in rows[0].keys() if c != "gains"]
-        widths = {c: max(len(c), *(len(r[c]) for r in rows)) for c in display_cols}
-        print(" | ".join(c.ljust(widths[c]) for c in display_cols))
-        print("-+-".join("-" * widths[c] for c in display_cols))
-        for r in rows:
-            print(" | ".join(r[c].ljust(widths[c]) for c in display_cols))
-        if args.csv:
-            out_csv = Path(args.csv)
-            out_csv.parent.mkdir(parents=True, exist_ok=True)
-            csv_cols = list(rows[0].keys())
-            with out_csv.open("w", encoding="utf-8", newline="") as fh:
-                w = csv.DictWriter(fh, fieldnames=csv_cols)
-                w.writeheader()
-                w.writerows(rows)
-            print(f"\nSaved schedule CSV -> {out_csv}")
-        return 0
 
-    if args.cmd == "calibrate":
-        out = write_calibration_xld(args.output, args.speaker)
-        print(f"Wrote 6 calibration loudspeakers -> {out}")
-        print("Import via EASE 5: FILE > PROJECT > ADD and confirm each box aims/rolls as labelled.")
-        return 0
+        if args.cmd == "read":
+            speakers = read_xld(args.xld)
+            rows = analyze_speakers(speakers, model_path=args.model)
+            csv_cols = [
+                "label", "speaker", "x_ft", "y_ft", "z_ft", "ver_deg", "hor_deg", "rot_deg",
+                "delay_ms", "gain_1k_db", "gains", "watts", "phase",
+                "floor_aim_xy_ft", "inside_room", "audience_hit",
+            ]
+            if not rows:
+                print("No loudspeakers found in file.")
+                if args.csv:
+                    out_csv = Path(args.csv)
+                    out_csv.parent.mkdir(parents=True, exist_ok=True)
+                    with out_csv.open("w", encoding="utf-8", newline="") as fh:
+                        w = csv.DictWriter(fh, fieldnames=csv_cols)
+                        w.writeheader()
+                    print(f"\nSaved empty schedule CSV -> {out_csv}")
+                return 0
+            # Keep console table concise by omitting the 21-band `gains` column (still written to --csv)
+            display_cols = [c for c in rows[0].keys() if c != "gains"]
+            widths = {c: max(len(c), *(len(r[c]) for r in rows)) for c in display_cols}
+            print(" | ".join(c.ljust(widths[c]) for c in display_cols))
+            print("-+-".join("-" * widths[c] for c in display_cols))
+            for r in rows:
+                print(" | ".join(r[c].ljust(widths[c]) for c in display_cols))
+            if args.csv:
+                out_csv = Path(args.csv)
+                out_csv.parent.mkdir(parents=True, exist_ok=True)
+                with out_csv.open("w", encoding="utf-8", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                    w.writeheader()
+                    w.writerows(rows)
+                print(f"\nSaved schedule CSV -> {out_csv}")
+            return 0
+
+        if args.cmd == "calibrate":
+            out = write_calibration_xld(args.output, args.speaker)
+            print(f"Wrote 6 calibration loudspeakers -> {out}")
+            print("Import via EASE 5: FILE > PROJECT > ADD and confirm each box aims/rolls as labelled.")
+            return 0
+    except (ValueError, FileNotFoundError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     return 1
 

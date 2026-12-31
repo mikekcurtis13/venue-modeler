@@ -54,7 +54,11 @@ def _iter_exploded(entities, max_depth: int = 5):
             if ent.dxftype() == "INSERT" and depth < max_depth:
                 try:
                     yield from _walk(ent.virtual_entities(), depth + 1)
-                except Exception:
+                except Exception as exc:
+                    print(
+                        f"[merge_coplanar] WARNING: failed to explode INSERT block '{ent.dxf.get('name', '?')}': {exc}",
+                        file=sys.stderr,
+                    )
                     continue
             else:
                 yield ent
@@ -144,7 +148,7 @@ def _extract_raw_triangles(doc: ezdxf.document.Drawing) -> List[Tuple[str, np.nd
         elif dxftype == "MESH":
             verts = [(float(v[0]), float(v[1]), float(v[2])) for v in ent.vertices]
             for face_idx in ent.faces:
-                if len(face_idx) >= 3:
+                if len(face_idx) >= 3 and all(0 <= i < len(verts) for i in face_idx):
                     for tri in _triangulate_poly_3d([verts[i] for i in face_idx]):
                         tris.append((layer, tri))
 
@@ -332,17 +336,39 @@ def merge_coplanar(
 def _parse_layer_map(spec: Optional[str]) -> Dict[str, str]:
     if not spec:
         return {}
-    try:
-        p = Path(spec)
-        if len(spec) < 260 and p.is_file():
-            return json.loads(p.read_text(encoding="utf-8"))
-    except OSError:
-        pass
+    stripped = spec.strip()
+    if not stripped:
+        return {}
+    looks_like_file = "=" not in stripped
+    p = Path(stripped) if len(stripped) < 260 else None
+    if p is not None and p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Failed to read --layer-map JSON file '{stripped}': {exc}") from exc
+        if not isinstance(raw, dict):
+            raise ValueError(f"--layer-map JSON file '{stripped}' must contain a JSON object.")
+        out: Dict[str, str] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+                raise ValueError(f"Invalid layer map entry {k!r}: {v!r}; expected non-empty strings.")
+            out[k.strip()] = v.strip()
+        return out
+    if looks_like_file:
+        raise ValueError(f"--layer-map file not found (or missing '=' pair): {stripped}")
+
     mapping: Dict[str, str] = {}
-    for pair in spec.split(","):
-        if "=" in pair:
-            k, v = pair.split("=", 1)
-            mapping[k.strip()] = v.strip()
+    for pair in stripped.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        if "=" not in pair:
+            raise ValueError(f"Invalid --layer-map pair {pair!r}; expected 'Old=New'.")
+        k, v = pair.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not v:
+            raise ValueError(f"Invalid --layer-map pair {pair!r}; layer names must be non-empty.")
+        mapping[k] = v
     return mapping
 
 
@@ -351,9 +377,12 @@ def _parse_origin(spec: str) -> Tuple[float, float, float]:
     if len(parts) != 3:
         raise argparse.ArgumentTypeError(f"--origin expects 'x,y,z' (got {spec!r})")
     try:
-        return (float(parts[0]), float(parts[1]), float(parts[2]))
+        vals = (float(parts[0]), float(parts[1]), float(parts[2]))
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"--origin values must be numeric (got {spec!r})") from exc
+    if not all(math.isfinite(v) for v in vals):
+        raise argparse.ArgumentTypeError(f"--origin values must be finite (got {spec!r})")
+    return vals
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -370,16 +399,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--require-dwg", action="store_true", help="Fail if .dwg was requested and ODA is not installed")
     args = parser.parse_args(argv)
 
-    stats = merge_coplanar(
-        args.input,
-        args.output,
-        in_units=args.in_units,
-        origin=args.origin,
-        rotate_z_deg=args.rotate_z,
-        layer_map=_parse_layer_map(args.layer_map),
-        flip_normals=args.flip_normals,
-        require_dwg=args.require_dwg,
-    )
+    try:
+        lmap = _parse_layer_map(args.layer_map)
+        stats = merge_coplanar(
+            args.input,
+            args.output,
+            in_units=args.in_units,
+            origin=args.origin,
+            rotate_z_deg=args.rotate_z,
+            layer_map=lmap,
+            flip_normals=args.flip_normals,
+            require_dwg=args.require_dwg,
+        )
+    except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     written = stats["dwg_path"] or stats["dxf_path"]
     print(
         f"Merged {stats['input_triangles']} input triangles into "
