@@ -108,9 +108,9 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
 
     template = _extract_skill_template()
 
-    # Case 1: Project-level install at <project>/.claude/skills/acoustic-venue-model/scripts
+    # Case 1: Project-level install at <project>/.claude/skills/venue-modeler/scripts
     proj = tmp_path / "client_proj"
-    skill_scripts = proj / ".claude" / "skills" / "acoustic-venue-model" / "scripts"
+    skill_scripts = proj / ".claude" / "skills" / "venue-modeler" / "scripts"
     skill_scripts.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts" / "ease_cad.py", skill_scripts / "ease_cad.py")
 
@@ -123,7 +123,7 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
     clean_env["HOME"] = str(tmp_path / "empty_home")
 
     # Strip editable-install finders/paths so both cases exercise the template's
-    # own discovery logic even when acoustic-venue-model is installed via `pip install -e .`.
+    # own discovery logic even when venue-modeler is installed via `pip install -e .`.
     runner = (
         "import importlib, os, runpy, sys\n"
         "script_path, repo_scripts = sys.argv[1], os.path.realpath(sys.argv[2])\n"
@@ -136,7 +136,7 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
         "    f for f in sys.meta_path\n"
         "    if not any(\n"
         "        tok in (getattr(f, '__module__', '') + ' ' + type(f).__name__).lower()\n"
-        "        for tok in ('editable', 'acoustic_venue_model', 'ease_room_model')\n"
+        "        for tok in ('editable', 'venue_modeler', 'acoustic_venue_model', 'ease_room_model')\n"
         "    )\n"
         "]\n"
         "sys.modules.pop('ease_cad', None)\n"

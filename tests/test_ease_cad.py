@@ -228,7 +228,7 @@ def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch
             }),
             encoding="utf-8",
         )
-        monkeypatch.setenv("ACOUSTIC_VENUE_CONFIG", str(cfg_file))
+        monkeypatch.setenv("VENUE_MODELER_CONFIG", str(cfg_file))
         dwg_cfg = convert_dxf_to_dwg(src, tmp_path / "sample_cfg.dwg")
         assert dwg_cfg.read_bytes() == b"CONVERTED_BYTES"
 

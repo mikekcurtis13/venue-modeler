@@ -1,4 +1,4 @@
-# Acoustic Venue Model Skill
+# Venue Modeler Skill
 
 An open-source **Agent Skill** and Python toolkit for turning architectural drawings, PDFs, scans, site photos, SketchUp models, civil drawings, USGS lidar, or EASE Focus projects into clean canonical 3D room models (`.dwg` / `.dxf`) for **AFMG EASE 5** — with an offline **interactive 3D HTML viewer**, self-checking control dimensions, multi-target export (**Fulcrum One, MAPP 3D, JBL Venue Synthesis, CODA Audio, Universal / SketchUp, EASE Focus 3**), and bidirectional **`.xld`** loudspeaker tooling.
 
@@ -6,12 +6,12 @@ An open-source **Agent Skill** and Python toolkit for turning architectural draw
 
 Copy and paste this into **Claude Code, Antigravity, Cursor, or Codex**:
 
-> Install the EASE 5 room modeling skill from https://github.com/mikekcurtis13/ease-room-drawing and install its Python requirements.
+> Install the EASE 5 room modeling skill from https://github.com/mikekcurtis13/venue-modeler and install its Python requirements.
 
 Or install via the cross-agent CLI:
 
 ```bash
-npx skills add mikekcurtis13/ease-room-drawing
+npx skills add mikekcurtis13/venue-modeler
 ```
 
 > **Want `.dwg` files in addition to `.dxf`?** Download and install the free **[ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)** (Windows, macOS, Linux). Once installed, the toolkit auto-detects it and outputs R2018 `.dwg` automatically. Without ODA, everything still runs and exports clean R2018 `.dxf` files.
@@ -36,10 +36,10 @@ This repository follows the open **Agent Skills** format (`SKILL.md` at the repo
 
 ```bash
 # Clone into your agent's skills directory (example: Claude Code global skills)
-git clone https://github.com/mikekcurtis13/ease-room-drawing.git ~/.claude/skills/acoustic-venue-model
+git clone https://github.com/mikekcurtis13/venue-modeler.git ~/.claude/skills/venue-modeler
 
 # Or install Python dependencies in a virtual environment
-cd ease-room-drawing
+cd venue-modeler
 python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -75,7 +75,7 @@ Set your preferred working/display/export units (`ft` or `m`) and default export
 python scripts/setup_config.py --units ft --targets ease5,fulcrum,jbl
 # Metric example:
 python scripts/setup_config.py --units m --targets ease5,universal
-# Optional per-project override (.acoustic-venue-model.json):
+# Optional per-project override (.venue-modeler.json):
 python scripts/setup_config.py --project --units m
 ```
 
@@ -91,7 +91,7 @@ Explicit `--units` / `--targets` flags always override saved defaults, and canon
 | [`scripts/check_model.py`](scripts/check_model.py) | QA validator (units, origin, face counts, `3DFACE`s, planarity, overlaps, open edges, flipped faces, enclosed volume, `--expect` dimension checks, architectural sanity warnings, Sanity Receipt) with `--diff`, 4-view PNG, and interactive HTML viewer. Exits non-zero on errors. |
 | [`scripts/viewer_html.py`](scripts/viewer_html.py) | Self-contained zero-CDN offline WebGL 3D HTML viewer (orbit, camera presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, QA/defect HUD). |
 | [`scripts/export_model.py`](scripts/export_model.py) | Format-first quad-preserving exporter (`ease5`, `dxf-3dface`, `obj`, `dae`, `universal`, `underlay`; optional triangulated `dxf-polyface`) plus platform presets (`fulcrum`, `jbl`, `mapp3d`, `coda`, `ease-focus-3`). |
-| [`scripts/setup_config.py`](scripts/setup_config.py) | First-run user preferences (`ft`/`m` units and default export targets) stored in `~/.config/acoustic-venue-model/config.json` with optional `.acoustic-venue-model.json` override. |
+| [`scripts/setup_config.py`](scripts/setup_config.py) | First-run user preferences (`ft`/`m` units and default export targets) stored in `~/.config/venue-modeler/config.json` with optional `.venue-modeler.json` override. |
 | [`scripts/merge_coplanar.py`](scripts/merge_coplanar.py) | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | [`scripts/inspect_cad.py`](scripts/inspect_cad.py) | Surveys client DWGs/DXFs, plots 2D coordinate grids in feet, dumps wall coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
 | [`scripts/pdf_tools.py`](scripts/pdf_tools.py) | Indexes PDF sets with thumbnails, renders full sheets or high-DPI `--crop` windows (capped at 6000 px on the long edge) with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |

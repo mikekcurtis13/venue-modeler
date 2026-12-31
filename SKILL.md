@@ -1,5 +1,5 @@
 ---
-name: acoustic-venue-model
+name: venue-modeler
 description: >
   Build clean 3D room models (.dwg / .dxf) for AFMG EASE 5 and read/write EASE
   loudspeaker files (.xld) from architectural DWGs, DXFs, PDF drawing sets,
@@ -13,7 +13,7 @@ description: >
   planes, or to make, import, or check an .xld speaker file.
 ---
 
-# Acoustic Venue Model & Multi-Platform Export Skill
+# Venue Modeler & Multi-Platform Export Skill
 
 Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or triangle-soup CAD exports into a **clean canonical 3D room model (`.dwg` / `.dxf`)** for **AFMG EASE 5**, inspect it in a **self-contained interactive 3D HTML viewer**, verify real-world dimensions, export to other acoustic platforms (**Fulcrum One, MAPP 3D, JBL Venue Synthesis, CODA Audio, Universal / SketchUp, EASE Focus 3**), and exchange loudspeaker coordinates/aiming via **`.xld`**.
 
@@ -68,7 +68,7 @@ If `"configured": false`, ask **once** for their **preferred units (`ft` or `m`)
 python scripts/setup_config.py --units <ft|m> --targets ease5,fulcrum,jbl
 ```
 
-Preferences live at `~/.config/acoustic-venue-model/config.json` and can be updated anytime (or overridden per repo with `--project` → `.acoustic-venue-model.json`). Explicit `--units` / `--targets` flags always win, and canonical **EASE 5** DXF/DWG outputs always remain in **inches** (`$INSUNITS = 1`).
+Preferences live at `~/.config/venue-modeler/config.json` and can be updated anytime (or overridden per repo with `--project` → `.venue-modeler.json`). Explicit `--units` / `--targets` flags always win, and canonical **EASE 5** DXF/DWG outputs always remain in **inches** (`$INSUNITS = 1`).
 
 Accept whatever source assets the user hands you (PDF set, DWG/DXF, SketchUp, site photos, laser notes, or venue address for aerial + lidar). Ask **one brief kickoff question** only for what isn't already stated:
 - **Export targets?** Default to the user's saved `default_targets` (or **EASE 5** `.dwg`/`.dxf`). Optional additional targets: **Fulcrum One**, **MAPP 3D**, **JBL Venue Synthesis**, **CODA Audio**, **Universal / SketchUp**, or **EASE Focus 3**.
@@ -105,10 +105,14 @@ if importlib.util.find_spec("ease_cad") is None:
     if os.environ.get("EASE_SKILL_DIR"):
         candidates.append(Path(os.environ["EASE_SKILL_DIR"]))
     for ancestor in [here, *here.parents]:
+        candidates.append(ancestor / ".claude/skills/venue-modeler/scripts")
+        candidates.append(ancestor / ".agents/skills/venue-modeler/scripts")
         candidates.append(ancestor / ".claude/skills/acoustic-venue-model/scripts")
         candidates.append(ancestor / ".agents/skills/acoustic-venue-model/scripts")
         candidates.append(ancestor / ".claude/skills/ease-room-model/scripts")
     candidates.extend([
+        Path.home() / ".claude/skills/venue-modeler/scripts",
+        Path.home() / ".agents/skills/venue-modeler/scripts",
         Path.home() / ".claude/skills/acoustic-venue-model/scripts",
         Path.home() / ".agents/skills/acoustic-venue-model/scripts",
         Path.home() / ".claude/skills/ease-room-model/scripts",
@@ -240,7 +244,7 @@ python scripts/xld.py calibrate cal.xld --speaker "<Exact GLL Display Name>"
 | `scripts/check_model.py` | QA validator with localized 3D defect coordinates, `--expect` dimension checks, architectural sanity warnings, Sanity Receipt, `--diff` revision comparison, 4-view preview PNG, and interactive HTML viewer hook. Exits non-zero on errors. |
 | `scripts/viewer_html.py` | Generates a self-contained zero-CDN offline WebGL 3D HTML viewer with orbit/presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, and QA/defect HUD. |
 | `scripts/export_model.py` | Format-first quad-preserving exporter (`ease5`, `dxf-3dface`, `obj`, `dae`, `universal`, `underlay`; optional triangulated `dxf-polyface`) plus platform presets (`fulcrum`, `jbl`, `mapp3d`, `coda`, `ease-focus-3`). |
-| `scripts/setup_config.py` | Manages first-run default units (`ft`/`m`) and export targets (`~/.config/acoustic-venue-model/config.json` + optional `.acoustic-venue-model.json` override). |
+| `scripts/setup_config.py` | Manages first-run default units (`ft`/`m`) and export targets (`~/.config/venue-modeler/config.json` + optional `.venue-modeler.json` override). |
 | `scripts/merge_coplanar.py` | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | `scripts/inspect_cad.py` | Surveys client DWGs/DXFs, renders coordinate-grid plots, dumps wall line coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
 | `scripts/pdf_tools.py` | Indexes PDF drawing sets with thumbnails, renders full sheets or full-DPI `--crop` regions with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |
