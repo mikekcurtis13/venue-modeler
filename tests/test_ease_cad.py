@@ -215,6 +215,27 @@ def test_remote_oda_converter_env_and_error_handling(tmp_path: Path, monkeypatch
         monkeypatch.setenv("ODA_CONVERTER_TOKEN", "wrong")
         with pytest.raises(RuntimeError, match="HTTP 401"):
             convert_dxf_to_dwg(src, tmp_path / "fail.dwg")
+
+        # Config fallback when env vars are unset (standalone ease_cad reader)
+        import json
+        monkeypatch.delenv("ODA_CONVERTER_URL", raising=False)
+        monkeypatch.delenv("ODA_CONVERTER_TOKEN", raising=False)
+        cfg_file = tmp_path / "oda_cfg.json"
+        cfg_file.write_text(
+            json.dumps({
+                "oda_converter_url": f"http://127.0.0.1:{port}",
+                "oda_converter_token": "secret-tok",
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("ACOUSTIC_VENUE_CONFIG", str(cfg_file))
+        dwg_cfg = convert_dxf_to_dwg(src, tmp_path / "sample_cfg.dwg")
+        assert dwg_cfg.read_bytes() == b"CONVERTED_BYTES"
+
+        # Env var overrides config URL (pointing at unreachable port -> fails even though config is valid)
+        monkeypatch.setenv("ODA_CONVERTER_URL", "http://127.0.0.1:1")
+        with pytest.raises(RuntimeError, match="unreachable"):
+            convert_dxf_to_dwg(src, tmp_path / "override.dwg")
     finally:
         server.shutdown()
         server.server_close()

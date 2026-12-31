@@ -54,7 +54,7 @@ pip install pymupdf          # Optional: for scripts/pdf_tools.py
 export ODA_FILE_CONVERTER="/path/to/ODAFileConverter"
 ```
 
-If desktop ODA pops up GUI windows during background runs on macOS, you can optionally point the toolkit at **your own private** headless Linux container (Docker or Railway) with `ODA_CONVERTER_URL` and `ODA_CONVERTER_TOKEN` — see [`references/self-host-oda.md`](references/self-host-oda.md). By default, zero network requests are ever made.
+If desktop ODA pops up GUI windows during background runs on macOS, you can deploy the ready-to-use [`deploy/oda-railway/`](deploy/oda-railway/) container on **your own private** Docker or Railway instance and save the endpoint once with `python scripts/setup_config.py --oda-url <url> --oda-token <token>` (or via `ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN` env vars) — see [`references/self-host-oda.md`](references/self-host-oda.md). By default, zero network requests are ever made.
 
 ---
 

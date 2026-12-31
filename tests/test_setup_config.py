@@ -181,3 +181,46 @@ def test_check_model_and_viewer_html_use_configured_units(tmp_path: Path):
     html_ft = tmp_path / "imperial_viewer.html"
     check_model(src, html_path=html_ft, display_units="ft")
     assert '"units":"ft"' in html_ft.read_text(encoding="utf-8")
+
+
+def test_oda_config_permissions_masking_project_guard_and_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    import stat
+
+    monkeypatch.chdir(tmp_path)
+
+    # Refuse saving bearer token in a project-local file
+    with pytest.raises(ValueError, match="Refusing to save oda_converter_token"):
+        save_config(project=True, oda_token="should-fail")
+
+    # Save global URL + token -> file mode 0600, masked in --show --json
+    assert setup_main([
+        "--oda-url", "https://oda.example.test/",
+        "--oda-token", "super-secret-oda-tok",
+        "--json",
+    ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["oda_converter_url"] == "https://oda.example.test"
+    assert out["oda_converter_token_set"] is True
+    assert out["oda_converter_token"] == "***"
+    assert "super-secret-oda-tok" not in json.dumps(out)
+
+    cfg_file = Path(out["global_path"])
+    mode = stat.S_IMODE(cfg_file.stat().st_mode)
+    assert mode == 0o600
+
+    # --reveal-secrets exposes raw token when explicitly requested
+    assert setup_main(["--show", "--reveal-secrets", "--json"]) == 0
+    rev = json.loads(capsys.readouterr().out)
+    assert rev["oda_converter_token"] == "super-secret-oda-tok"
+
+    # --clear-oda removes both keys while preserving units/default_targets
+    assert setup_main(["--clear-oda", "--json"]) == 0
+    cleared = json.loads(capsys.readouterr().out)
+    assert cleared["oda_converter_url"] is None
+    assert cleared["oda_converter_token_set"] is False
+    assert "oda_converter_token" not in cleared
+    assert cleared["units"] == "ft"
+    assert cleared["default_targets"] == ["ease5"]
+

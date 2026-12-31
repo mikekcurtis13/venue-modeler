@@ -80,6 +80,25 @@ def normalize_units(units: str) -> str:
     return cleaned
 
 
+def normalize_oda_url(url: str) -> str:
+    """Validate and normalize an http(s) remote ODA converter base URL."""
+    if not isinstance(url, str):
+        raise ValueError(f"Invalid oda_converter_url {url!r}; expected http:// or https:// URL.")
+    cleaned = url.strip().rstrip("/")
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")) or len(cleaned) <= 8:
+        raise ValueError(
+            f"Invalid oda_converter_url '{url}'. Must start with http:// or https://."
+        )
+    return cleaned
+
+
+def normalize_oda_token(token: str) -> str:
+    """Validate and normalize a remote ODA bearer token."""
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("oda_converter_token must be a non-empty string.")
+    return token.strip()
+
+
 def normalize_targets(targets: Union[str, Sequence[str]]) -> List[str]:
     """Resolve, validate, and deduplicate export target names preserving order."""
     if isinstance(targets, str):
@@ -161,13 +180,23 @@ def _read_config_file(path: Path) -> Dict[str, Any]:
                 f"Invalid 'default_targets' in {path}: expected list of strings or comma-separated string."
             )
         parsed["default_targets"] = normalize_targets(dt)
+    if "oda_converter_url" in data and data["oda_converter_url"] is not None:
+        parsed["oda_converter_url"] = normalize_oda_url(data["oda_converter_url"])
+    if "oda_converter_token" in data and data["oda_converter_token"] is not None:
+        parsed["oda_converter_token"] = normalize_oda_token(data["oda_converter_token"])
     return parsed
 
 
-def load_config(start_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+def load_config(
+    start_dir: Optional[Union[str, Path]] = None,
+    *,
+    include_secrets: bool = False,
+) -> Dict[str, Any]:
     """Load merged effective configuration (defaults <- global <- project)."""
     units = DEFAULT_UNITS
     default_targets = list(DEFAULT_TARGETS)
+    oda_url: Optional[str] = None
+    oda_token: Optional[str] = None
     sources: List[Path] = []
 
     global_path = get_global_config_path()
@@ -177,6 +206,10 @@ def load_config(start_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
             units = g_data["units"]
         if "default_targets" in g_data:
             default_targets = g_data["default_targets"]
+        if "oda_converter_url" in g_data:
+            oda_url = g_data["oda_converter_url"]
+        if "oda_converter_token" in g_data:
+            oda_token = g_data["oda_converter_token"]
         sources.append(global_path)
 
     proj_path = find_project_config_path(start_dir)
@@ -192,17 +225,24 @@ def load_config(start_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
                 units = p_data["units"]
             if "default_targets" in p_data:
                 default_targets = p_data["default_targets"]
+            if "oda_converter_url" in p_data:
+                oda_url = p_data["oda_converter_url"]
             sources.append(proj_path)
 
-    return {
+    result: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "units": units,
         "default_targets": default_targets,
+        "oda_converter_url": oda_url,
+        "oda_converter_token_set": bool(oda_token),
         "configured": bool(sources),
         "sources": [str(p) for p in sources],
         "global_path": str(global_path),
         "project_path": str(proj_path) if proj_path is not None else None,
     }
+    if oda_token is not None:
+        result["oda_converter_token"] = oda_token if include_secrets else "***"
+    return result
 
 
 def config_exists(start_dir: Optional[Union[str, Path]] = None) -> bool:
@@ -228,11 +268,20 @@ def save_config(
     *,
     units: Optional[str] = None,
     default_targets: Optional[Union[str, Sequence[str]]] = None,
+    oda_url: Optional[str] = None,
+    oda_token: Optional[str] = None,
+    clear_oda: bool = False,
     project: bool = False,
     path: Optional[Union[str, Path]] = None,
     start_dir: Optional[Union[str, Path]] = None,
 ) -> Path:
     """Persist user or project defaults to JSON, preserving unset existing keys."""
+    if project and oda_token is not None:
+        raise ValueError(
+            "Refusing to save oda_converter_token into a project-local file that could be "
+            "committed to git; store it in global config or ODA_CONVERTER_TOKEN instead."
+        )
+
     target = _resolve_target_path(project=project, path=path, start_dir=start_dir)
     existing: Dict[str, Any] = {}
     if target.is_file():
@@ -258,8 +307,23 @@ def save_config(
             payload["default_targets"] = existing["default_targets"]
         else:
             payload["default_targets"] = list(DEFAULT_TARGETS)
+
+    if not clear_oda:
+        eff_oda_url = normalize_oda_url(oda_url) if oda_url is not None else existing.get("oda_converter_url")
+        if eff_oda_url is not None:
+            payload["oda_converter_url"] = eff_oda_url
+        if not project:
+            eff_oda_token = normalize_oda_token(oda_token) if oda_token is not None else existing.get("oda_converter_token")
+            if eff_oda_token is not None:
+                payload["oda_converter_token"] = eff_oda_token
+
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if "oda_converter_token" in payload:
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
     return target
 
 
@@ -277,11 +341,20 @@ def reset_config(
     return None
 
 
-def _print_human_config(cfg: Dict[str, Any], header: str = "Effective acoustic-venue-model config") -> None:
+def _print_human_config(
+    cfg: Dict[str, Any],
+    header: str = "Effective acoustic-venue-model config",
+    *,
+    reveal_secrets: bool = False,
+) -> None:
     print(f"=== {header} ===")
     print(f"Configured:      {'yes' if cfg['configured'] else 'no (using built-in defaults)'}")
     print(f"Units:           {cfg['units']}")
     print(f"Default targets: {', '.join(cfg['default_targets'])}")
+    if cfg.get("oda_converter_url"):
+        tok_disp = cfg.get("oda_converter_token", "not set") if reveal_secrets else ("set (***)" if cfg.get("oda_converter_token_set") else "not set")
+        print(f"ODA URL:         {cfg['oda_converter_url']}")
+        print(f"ODA Token:       {tok_disp}")
     print(f"Global file:     {cfg['global_path']}")
     if cfg["project_path"]:
         print(f"Project file:    {cfg['project_path']}")
@@ -291,13 +364,17 @@ def _print_human_config(cfg: Dict[str, Any], header: str = "Effective acoustic-v
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Configure default units and export targets for acoustic-venue-model."
+        description="Configure default units, export targets, and optional remote ODA converter for acoustic-venue-model."
     )
     parser.add_argument("--units", choices=list(VALID_UNITS), help="Default working/display/export units (ft or m)")
     parser.add_argument(
         "--targets",
         help="Comma-separated default export targets (e.g. ease5,fulcrum,jbl)",
     )
+    parser.add_argument("--oda-url", help="Remote headless ODA converter base URL (e.g. https://...up.railway.app)")
+    parser.add_argument("--oda-token", help="Bearer token for remote ODA converter (stored in global config with mode 0600)")
+    parser.add_argument("--clear-oda", action="store_true", help="Remove oda_converter_url and oda_converter_token from config")
+    parser.add_argument("--reveal-secrets", action="store_true", help="Show unmasked oda_converter_token in --show / --json output")
     parser.add_argument(
         "--project",
         action="store_true",
@@ -319,26 +396,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print("No config file found to remove.")
             return 0
 
-        if args.units is not None or args.targets is not None:
+        if (
+            args.units is not None
+            or args.targets is not None
+            or args.oda_url is not None
+            or args.oda_token is not None
+            or args.clear_oda
+        ):
             saved = save_config(
                 units=args.units,
                 default_targets=args.targets,
+                oda_url=args.oda_url,
+                oda_token=args.oda_token,
+                clear_oda=args.clear_oda,
                 project=args.project,
             )
-            cfg = load_config()
+            cfg = load_config(include_secrets=args.reveal_secrets)
             if args.json:
                 print(json.dumps(cfg, indent=2))
             else:
                 print(f"Saved config -> {saved}")
-                _print_human_config(cfg)
+                _print_human_config(cfg, reveal_secrets=args.reveal_secrets)
             return 0
 
         if args.show or args.json:
-            cfg = load_config()
+            cfg = load_config(include_secrets=args.reveal_secrets)
             if args.json:
                 print(json.dumps(cfg, indent=2))
             else:
-                _print_human_config(cfg)
+                _print_human_config(cfg, reveal_secrets=args.reveal_secrets)
             return 0
 
         if sys.stdin.isatty():

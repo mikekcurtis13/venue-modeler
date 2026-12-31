@@ -30,7 +30,7 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
   - `matplotlib >= 3.7.0`
 - **Optional:**
   - `pymupdf` (`pip install pymupdf`) — required for `scripts/pdf_tools.py`
-  - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with `ODA_FILE_CONVERTER`. To avoid desktop GUI popups on macOS, you can optionally point `ODA_CONVERTER_URL` (and `ODA_CONVERTER_TOKEN`) at your own private headless Linux container (Docker / Railway) — see [`references/self-host-oda.md`](references/self-host-oda.md). Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
+  - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with `ODA_FILE_CONVERTER`. To avoid desktop GUI popups on macOS, deploy the included [`deploy/oda-railway/`](deploy/oda-railway/) container to your own private Railway/Docker instance and save it via `python scripts/setup_config.py --oda-url <url> --oda-token <token>` (or `ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN` env vars) — see [`references/self-host-oda.md`](references/self-host-oda.md). Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
 - If the skill isn't in `~/.claude/skills`, set `EASE_SKILL_DIR` to its `scripts` folder.
 
 ---
