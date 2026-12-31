@@ -187,7 +187,7 @@ python scripts/export_model.py "EASE_Model/Venue_R1.dxf" \
 | `universal` | `sketchup`, `universal-sketchup` | R2013 `.dxf` + Z-up `.obj`/`.mtl`, ft/m | Generic bridge to SketchUp plugins (**d&b ArrayCalc Exchange `.dbacv`**, **Danley Direct**, **L-Acoustics Soundvision SU4SV**, **Adamson Blueprint AV**). |
 | `ease-focus-3` | `focus3` | `.csv` + `.md` manual-entry worksheet + zero-margin `.png` underlay | **Distinct from EASE 5** (Focus 3 has no 3D DXF import). Use `--group-tiers` to simplify stepped audience sections. |
 
-*Roadmap:* **RCF RDShape** is not an automated export target yet (RDShape currently documents STEP as export-only rather than a 3D CAD room import workflow).
+*Roadmap:* **RCF RDShape** is not an automated export target yet (confirmed: RDShape currently accepts 2D basemaps only and documents STEP as export-only; the calibrated zero-margin PNG underlay from `--targets ease-focus-3` can double as a scaled RDShape basemap until RCF adds native 3D venue import).
 
 ### 8. Loudspeakers (`.xld`)
 Create or inspect AFMG `.xld` loudspeaker files in the exact same room coordinate frame (load in EASE 5 via **FILE > PROJECT > ADD**):

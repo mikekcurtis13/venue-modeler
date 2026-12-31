@@ -121,14 +121,41 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
 
     clean_env = {k: v for k, v in os.environ.items() if k not in ("EASE_SKILL_DIR", "PYTHONPATH")}
     clean_env["HOME"] = str(tmp_path / "empty_home")
-    res_ok = subprocess.run(
-        [sys.executable, str(build_script)],
-        cwd=str(work_dir),
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
+
+    # Strip editable-install finders/paths so both cases exercise the template's
+    # own discovery logic even when acoustic-venue-model is installed via `pip install -e .`.
+    runner = (
+        "import importlib, os, runpy, sys\n"
+        "script_path, repo_scripts = sys.argv[1], os.path.realpath(sys.argv[2])\n"
+        "repo_root = os.path.dirname(repo_scripts)\n"
+        "sys.path[:] = [\n"
+        "    p for p in sys.path\n"
+        "    if not p or os.path.realpath(p) not in (repo_scripts, repo_root)\n"
+        "]\n"
+        "sys.meta_path[:] = [\n"
+        "    f for f in sys.meta_path\n"
+        "    if not any(\n"
+        "        tok in (getattr(f, '__module__', '') + ' ' + type(f).__name__).lower()\n"
+        "        for tok in ('editable', 'acoustic_venue_model', 'ease_room_model')\n"
+        "    )\n"
+        "]\n"
+        "sys.modules.pop('ease_cad', None)\n"
+        "importlib.invalidate_caches()\n"
+        "sys.argv = [script_path]\n"
+        "runpy.run_path(script_path, run_name='__main__')\n"
     )
+
+    def _run_template_without_editable(script_path: Path, cwd: Path):
+        return subprocess.run(
+            [sys.executable, "-c", runner, str(script_path), str(ROOT / "scripts")],
+            cwd=str(cwd),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    res_ok = _run_template_without_editable(build_script, work_dir)
     assert res_ok.returncode == 0, f"Template failed in project install:\n{res_ok.stderr}\n{res_ok.stdout}"
     assert (work_dir / "EASE_Model" / "Venue_R1.dxf").is_file()
 
@@ -137,14 +164,7 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
     isolated.mkdir()
     iso_script = isolated / "build_ease_model.py"
     iso_script.write_text(template, encoding="utf-8")
-    res_fail = subprocess.run(
-        [sys.executable, str(iso_script)],
-        cwd=str(isolated),
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    res_fail = _run_template_without_editable(iso_script, isolated)
     assert res_fail.returncode != 0
     assert "Could not find ease_cad.py" in res_fail.stderr
     assert "EASE_SKILL_DIR" in res_fail.stderr
