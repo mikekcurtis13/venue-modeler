@@ -540,8 +540,10 @@ def _face_to_clean_polygons(
 # ---------------------------------------------------------------------------
 
 def _sanitize_material_name(name: str, used: Dict[str, str]) -> str:
-    """Return a collision-safe ASCII OBJ/MTL/DAE material identifier."""
+    """Return a collision-safe ASCII OBJ/MTL/DAE material identifier (valid XML NCName)."""
     base = re.sub(r"[^A-Za-z0-9_]+", "_", name.strip().upper()).strip("_") or "SURFACE"
+    if base[0].isdigit():
+        base = f"M_{base}"
     cand = base
     idx = 2
     while cand in used and used[cand] != name:
@@ -808,8 +810,12 @@ def _write_obj_mtl(
         for f in by_layer[layer]:
             z_off = audience_offset_in if f.is_audience else 0.0
             polys, verts_in, _ = _face_to_clean_polygons(f)
+            used_idxs = sorted({i for poly in polys for i in poly})
+            if not used_idxs:
+                continue
+            remap = {old_i: new_i for new_i, old_i in enumerate(used_idxs)}
             pts = _rotate_and_scale_pts(
-                verts_in,
+                [verts_in[i] for i in used_idxs],
                 rotate_z_deg=rotate_z_deg,
                 scale=scale,
                 audience_offset_in=z_off,
@@ -818,7 +824,7 @@ def _write_obj_mtl(
             for px, py, pz in pts:
                 obj_lines.append(f"v {px:.6f} {py:.6f} {pz:.6f}")
             for poly in polys:
-                idxs = " ".join(str(base_idx + i) for i in poly)
+                idxs = " ".join(str(base_idx + remap[i]) for i in poly)
                 obj_lines.append(f"f {idxs}")
             next_v_idx += len(pts)
         obj_lines.append("")
@@ -838,6 +844,8 @@ def _write_collada_dae(
     audience_offset_in: float,
 ) -> Path:
     """Write a zero-dependency quad-preserving COLLADA 1.4.1 (.dae) file (Z-up)."""
+    from datetime import datetime, timezone
+
     scale = UNIT_SCALE_FROM_IN[units]
     unit_meter = UNIT_METER_FACTOR[units]
     dae_path.parent.mkdir(parents=True, exist_ok=True)
@@ -851,8 +859,11 @@ def _write_collada_dae(
             node.text = text
         return node
 
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     root = ET.Element(f"{{{ns}}}COLLADA", {"version": "1.4.1"})
     asset = _el(root, "asset")
+    _el(asset, "created", text=now_iso)
+    _el(asset, "modified", text=now_iso)
     _el(asset, "unit", {"name": UNIT_LONG_NAME[units], "meter": f"{unit_meter:g}"})
     _el(asset, "up_axis", text="Z_UP")
 
@@ -870,9 +881,11 @@ def _write_collada_dae(
         by_layer[f.layer].append(f)
 
     for layer in sorted(by_layer.keys()):
-        mat_id = _sanitize_material_name(layer, used_mat)
-        eff_id = f"{mat_id}-effect"
-        geom_id = f"{mat_id}-mesh"
+        base_id = _sanitize_material_name(layer, used_mat)
+        mat_id = f"{base_id}-material"
+        node_id = f"{base_id}-node"
+        eff_id = f"{base_id}-effect"
+        geom_id = f"{base_id}-mesh"
         r, g, b = _hex_to_rgb01(layer_color(layer))
         alpha = 0.45 if layer == "GLASS" else 1.0
 
@@ -883,7 +896,7 @@ def _write_collada_dae(
         diff = _el(lambert, "diffuse")
         _el(diff, "color", text=f"{r:.4f} {g:.4f} {b:.4f} {alpha:.4f}")
 
-        mat = _el(lib_mats, "material", {"id": mat_id, "name": mat_id})
+        mat = _el(lib_mats, "material", {"id": mat_id, "name": base_id})
         _el(mat, "instance_effect", {"url": f"#{eff_id}"})
 
         pos_vals: List[str] = []
@@ -893,8 +906,12 @@ def _write_collada_dae(
         for f in by_layer[layer]:
             z_off = audience_offset_in if f.is_audience else 0.0
             polys, verts_in, _ = _face_to_clean_polygons(f)
+            used_idxs = sorted({i for poly in polys for i in poly})
+            if not used_idxs:
+                continue
+            remap = {old_i: new_i for new_i, old_i in enumerate(used_idxs)}
             pts = _rotate_and_scale_pts(
-                verts_in,
+                [verts_in[i] for i in used_idxs],
                 rotate_z_deg=rotate_z_deg,
                 scale=scale,
                 audience_offset_in=z_off,
@@ -903,10 +920,10 @@ def _write_collada_dae(
                 pos_vals.append(f"{px:.6f} {py:.6f} {pz:.6f}")
             for poly in polys:
                 vcounts.append(str(len(poly)))
-                p_idxs.extend(str(v_base + i) for i in poly)
+                p_idxs.extend(str(v_base + remap[i]) for i in poly)
             v_base += len(pts)
 
-        geom = _el(lib_geoms, "geometry", {"id": geom_id, "name": mat_id})
+        geom = _el(lib_geoms, "geometry", {"id": geom_id, "name": base_id})
         mesh = _el(geom, "mesh")
         src = _el(mesh, "source", {"id": f"{geom_id}-positions"})
         _el(src, "float_array", {"id": f"{geom_id}-positions-array", "count": str(v_base * 3)}, " ".join(pos_vals))
@@ -919,16 +936,16 @@ def _write_collada_dae(
         verts_el = _el(mesh, "vertices", {"id": f"{geom_id}-vertices"})
         _el(verts_el, "input", {"semantic": "POSITION", "source": f"#{geom_id}-positions"})
 
-        polylist = _el(mesh, "polylist", {"material": mat_id, "count": str(len(vcounts))})
+        polylist = _el(mesh, "polylist", {"material": base_id, "count": str(len(vcounts))})
         _el(polylist, "input", {"semantic": "VERTEX", "source": f"#{geom_id}-vertices", "offset": "0"})
         _el(polylist, "vcount", text=" ".join(vcounts))
         _el(polylist, "p", text=" ".join(p_idxs))
 
-        node = _el(vscene, "node", {"id": mat_id, "name": mat_id, "type": "NODE"})
+        node = _el(vscene, "node", {"id": node_id, "name": base_id, "type": "NODE"})
         inst_g = _el(node, "instance_geometry", {"url": f"#{geom_id}"})
         bind_m = _el(inst_g, "bind_material")
         tc_m = _el(bind_m, "technique_common")
-        _el(tc_m, "instance_material", {"symbol": mat_id, "target": f"#{mat_id}"})
+        _el(tc_m, "instance_material", {"symbol": base_id, "target": f"#{mat_id}"})
 
     scene = _el(root, "scene")
     _el(scene, "instance_visual_scene", {"url": "#Scene"})
@@ -1034,25 +1051,41 @@ def _classify_quad_for_focus3(
     def _mid(idxs: Tuple[int, int]) -> np.ndarray:
         return 0.5 * (np.asarray(pts_scaled[idxs[0]], dtype=float) + np.asarray(pts_scaled[idxs[1]], dtype=float))
 
-    def _pair_score(pair: Tuple[Tuple[int, int], Tuple[int, int]]) -> float:
-        d = _mid(pair[0])[:2] - _mid(pair[1])[:2]
+    def _pair_score(pair: Tuple[Tuple[int, int], Tuple[int, int]]) -> Tuple[int, float]:
+        e_a, e_b = pair
+        m_a = _mid(e_a)
+        m_b = _mid(e_b)
+        dz_a = abs(float(pts_scaled[e_a[0]][2] - pts_scaled[e_a[1]][2]))
+        dz_b = abs(float(pts_scaled[e_b[0]][2] - pts_scaled[e_b[1]][2]))
+        dz_between = abs(float(m_a[2] - m_b[2]))
+        # Prefer the pair whose front/back edges are level and sloped along the depth axis
+        is_sloped_depth = 1 if (dz_between > tol_len and max(dz_a, dz_b) <= tol_len) else 0
+        d = m_a[:2] - m_b[:2]
         dn = float(np.linalg.norm(d))
-        return abs(float(d[1] / dn)) if dn >= 1e-6 else 0.0
+        y_align = abs(float(d[1] / dn)) if dn >= 1e-6 else 0.0
+        return (is_sloped_depth, y_align)
 
     (e0, e1) = max(parallel_pairs, key=_pair_score)
     m0 = _mid(e0)
     m1 = _mid(e1)
 
-    r0 = float(np.hypot(m0[0], m0[1]))
-    r1 = float(np.hypot(m1[0], m1[1]))
-    if r0 < r1 - 1e-6:
-        front_edge, back_edge, front_mid, back_mid = e0, e1, m0, m1
-    elif r1 < r0 - 1e-6:
-        front_edge, back_edge, front_mid, back_mid = e1, e0, m1, m0
-    elif m0[1] >= m1[1]:
-        front_edge, back_edge, front_mid, back_mid = e0, e1, m0, m1
+    if abs(float(m0[2] - m1[2])) > tol_len:
+        # For raked seating, the lower edge is always the front edge closest to the stage/floor
+        if m0[2] <= m1[2]:
+            front_edge, back_edge, front_mid, back_mid = e0, e1, m0, m1
+        else:
+            front_edge, back_edge, front_mid, back_mid = e1, e0, m1, m0
     else:
-        front_edge, back_edge, front_mid, back_mid = e1, e0, m1, m0
+        r0 = float(np.hypot(m0[0], m0[1]))
+        r1 = float(np.hypot(m1[0], m1[1]))
+        if r0 < r1 - 1e-6:
+            front_edge, back_edge, front_mid, back_mid = e0, e1, m0, m1
+        elif r1 < r0 - 1e-6:
+            front_edge, back_edge, front_mid, back_mid = e1, e0, m1, m0
+        elif m0[1] >= m1[1]:
+            front_edge, back_edge, front_mid, back_mid = e0, e1, m0, m1
+        else:
+            front_edge, back_edge, front_mid, back_mid = e1, e0, m1, m0
 
     axis_2d = front_mid[:2] - back_mid[:2]
     depth = float(np.linalg.norm(axis_2d))
@@ -1104,6 +1137,9 @@ def _export_focus3(
     units: str,
     group_tiers: bool = False,
     prefix: str = "ease_focus_3",
+    rotate_z_deg: float = 0.0,
+    exclude_audience: bool = False,
+    audience_offset_in: float = 0.0,
 ) -> List[Path]:
     """Export manual-entry worksheet (CSV + MD) and calibrated zero-margin PNG underlay."""
     if units not in ("ft", "m"):
@@ -1118,8 +1154,18 @@ def _export_focus3(
     md_path = out_dir / f"{stem}_{prefix}_zones.md"
     png_path = out_dir / f"{stem}_{prefix}_plan.png"
 
-    audience_faces = [f for f in faces if f.is_audience]
+    audience_faces = [] if exclude_audience else [f for f in faces if f.is_audience]
     structural_faces = [f for f in faces if not f.is_audience]
+
+    def _xform_face_pts(face: ExtractedFace) -> np.ndarray:
+        z_off = audience_offset_in if face.is_audience else 0.0
+        pts = _rotate_and_scale_pts(
+            face.vertices,
+            rotate_z_deg=rotate_z_deg,
+            scale=scale,
+            audience_offset_in=z_off,
+        )
+        return np.asarray(pts, dtype=float)
 
     audience_faces.sort(
         key=lambda f: (f.layer, round(float(np.mean([v[2] for v in f.vertices])), 2), f.face_index)
@@ -1130,7 +1176,7 @@ def _export_focus3(
     zone_labels_for_plot: List[Tuple[str, float, float]] = []
 
     def _face_center_xy(face: ExtractedFace) -> Tuple[float, float]:
-        pts = np.asarray(face.vertices, dtype=float) * scale
+        pts = _xform_face_pts(face)
         return (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
 
     for f in audience_faces:
@@ -1165,8 +1211,9 @@ def _export_focus3(
             zone_labels_for_plot.append((zid, lx, ly))
             continue
 
+        xformed = _xform_face_pts(f)
         pts_scaled = [
-            (f.vertices[i][0] * scale, f.vertices[i][1] * scale, f.vertices[i][2] * scale)
+            (float(xformed[i, 0]), float(xformed[i, 1]), float(xformed[i, 2]))
             for i in ring_idx
         ]
         cls = _classify_quad_for_focus3(pts_scaled, tol_len=tol_len)
@@ -1233,77 +1280,103 @@ def _export_focus3(
     if group_tiers and classified_items:
         groups: Dict[Tuple[str, int], List[Tuple[ExtractedFace, Dict[str, Any]]]] = defaultdict(list)
         for f, c in classified_items:
-            ori_bucket = int(round(c["orientation_deg"] / 5.0))
+            ori_bucket = int(round((c["orientation_deg"] % 360.0) / 5.0)) % 72
             groups[(f.layer, ori_bucket)].append((f, c))
 
+        lat_tol = max(tol_len * 4, 0.25)
+        width_tol = max(tol_len * 4, 0.2)
         z_num = len(rows) + 1
         for (layer, _), members in groups.items():
-            if len(members) == 1:
-                _, c = members[0]
-                zid = f"Z{z_num:02d}"
-                rows.append(_emit_classified_row(zid, "A01", layer, c, max_err="0.00"))
-                lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
-                zone_labels_for_plot.append((zid, lx, ly))
-                z_num += 1
-                continue
-
             fx, fy = members[0][1]["facing_vec"]
             depth_dir = (-fx, -fy)
-            members.sort(
-                key=lambda item: item[1]["front_center_x"] * depth_dir[0] + item[1]["front_center_y"] * depth_dir[1]
-            )
-            origin_front = (members[0][1]["front_center_x"], members[0][1]["front_center_y"])
+            lat_dir = (-depth_dir[1], depth_dir[0])
 
-            d_samples: List[Tuple[float, float]] = []
-            max_w_diff = 0.0
-            for _, c in members:
-                d0 = (c["front_center_x"] - origin_front[0]) * depth_dir[0] + (c["front_center_y"] - origin_front[1]) * depth_dir[1]
-                d1 = d0 + c["plan_depth"]
-                d_samples.append((d0, c["start_z"]))
-                d_samples.append((d1, c["end_z"]))
-                max_w_diff = max(max_w_diff, abs(c["front_width"] - members[0][1]["front_width"]))
+            # Partition into collinear lateral lanes so side-by-side blocks never merge
+            lanes: List[List[Tuple[ExtractedFace, Dict[str, Any]]]] = []
+            for item in members:
+                _, c = item
+                lat_pos = c["front_center_x"] * lat_dir[0] + c["front_center_y"] * lat_dir[1]
+                placed = False
+                for lane in lanes:
+                    ref = lane[0][1]
+                    ref_lat = ref["front_center_x"] * lat_dir[0] + ref["front_center_y"] * lat_dir[1]
+                    if abs(lat_pos - ref_lat) <= lat_tol and abs(c["front_width"] - ref["front_width"]) <= width_tol:
+                        lane.append(item)
+                        placed = True
+                        break
+                if not placed:
+                    lanes.append([item])
 
-            total_d = max(d for d, _ in d_samples)
-            if total_d <= 1e-6 or max_w_diff > max(tol_len * 4, 0.2):
-                for a_i, (_, c) in enumerate(members, 1):
+            for lane in lanes:
+                if len(lane) == 1:
+                    _, c = lane[0]
                     zid = f"Z{z_num:02d}"
-                    rows.append(_emit_classified_row(zid, f"A{a_i:02d}", layer, c, max_err="0.00"))
+                    rows.append(_emit_classified_row(zid, "A01", layer, c, max_err="0.00"))
                     lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
                     zone_labels_for_plot.append((zid, lx, ly))
                     z_num += 1
-                continue
+                    continue
 
-            ds = np.array([p[0] for p in d_samples], dtype=float)
-            zs = np.array([p[1] for p in d_samples], dtype=float)
-            slope, intercept = np.polyfit(ds, zs, 1)
-            fit_zs = slope * ds + intercept
-            max_err = float(np.max(np.abs(zs - fit_zs)))
-            start_z = float(intercept)
-            end_z = float(slope * total_d + intercept)
-            rise = end_z - start_z
-            merged = {
-                "shape": members[0][1]["shape"],
-                "status": "grouped_simplified",
-                "orientation_deg": members[0][1]["orientation_deg"],
-                "front_center_x": origin_front[0],
-                "front_center_y": origin_front[1],
-                "front_width": members[0][1]["front_width"],
-                "back_width": members[-1][1]["back_width"],
-                "start_d": 0.0,
-                "end_d": total_d,
-                "plan_depth": total_d,
-                "slope_length": math.hypot(total_d, rise),
-                "start_z": start_z,
-                "end_z": end_z,
-                "rake_deg": math.degrees(math.atan2(rise, total_d)),
-                "notes": f"Simplified from {len(members)} stepped tiers on {layer} (max vertical fit error {max_err:.2f} {units}).",
-            }
-            zid = f"Z{z_num:02d}"
-            rows.append(_emit_classified_row(zid, "A01", layer, merged, max_err=f"{max_err:.3f}"))
-            mx_plot = float(origin_front[0] + depth_dir[0] * total_d * 0.5)
-            my_plot = float(origin_front[1] + depth_dir[1] * total_d * 0.5)
-            zone_labels_for_plot.append((zid, mx_plot, my_plot))
-            z_num += 1
+                lane.sort(
+                    key=lambda item: item[1]["front_center_x"] * depth_dir[0] + item[1]["front_center_y"] * depth_dir[1]
+                )
+                origin_front = (lane[0][1]["front_center_x"], lane[0][1]["front_center_y"])
+
+                d_samples: List[Tuple[float, float]] = []
+                max_w_diff = 0.0
+                overlapping = False
+                prev_d1: Optional[float] = None
+                for _, c in lane:
+                    d0 = (c["front_center_x"] - origin_front[0]) * depth_dir[0] + (c["front_center_y"] - origin_front[1]) * depth_dir[1]
+                    d1 = d0 + c["plan_depth"]
+                    if prev_d1 is not None and d0 < prev_d1 - max(tol_len * 2, 0.1):
+                        overlapping = True
+                    prev_d1 = d1
+                    d_samples.append((d0, c["start_z"]))
+                    d_samples.append((d1, c["end_z"]))
+                    max_w_diff = max(max_w_diff, abs(c["front_width"] - lane[0][1]["front_width"]))
+
+                total_d = max(d for d, _ in d_samples)
+                if total_d <= 1e-6 or max_w_diff > width_tol or overlapping:
+                    for a_i, (_, c) in enumerate(lane, 1):
+                        zid = f"Z{z_num:02d}"
+                        rows.append(_emit_classified_row(zid, f"A{a_i:02d}", layer, c, max_err="0.00"))
+                        lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
+                        zone_labels_for_plot.append((zid, lx, ly))
+                        z_num += 1
+                    continue
+
+                ds = np.array([p[0] for p in d_samples], dtype=float)
+                zs = np.array([p[1] for p in d_samples], dtype=float)
+                slope, intercept = np.polyfit(ds, zs, 1)
+                fit_zs = slope * ds + intercept
+                max_err = float(np.max(np.abs(zs - fit_zs)))
+                start_z = float(intercept)
+                end_z = float(slope * total_d + intercept)
+                rise = end_z - start_z
+                merged = {
+                    "shape": lane[0][1]["shape"],
+                    "status": "grouped_simplified",
+                    "orientation_deg": lane[0][1]["orientation_deg"],
+                    "front_center_x": origin_front[0],
+                    "front_center_y": origin_front[1],
+                    "front_width": lane[0][1]["front_width"],
+                    "back_width": lane[-1][1]["back_width"],
+                    "start_d": 0.0,
+                    "end_d": total_d,
+                    "plan_depth": total_d,
+                    "slope_length": math.hypot(total_d, rise),
+                    "start_z": start_z,
+                    "end_z": end_z,
+                    "rake_deg": math.degrees(math.atan2(rise, total_d)),
+                    "notes": f"Simplified from {len(lane)} stepped tiers on {layer} (max vertical fit error {max_err:.2f} {units}).",
+                }
+                zid = f"Z{z_num:02d}"
+                rows.append(_emit_classified_row(zid, "A01", layer, merged, max_err=f"{max_err:.3f}"))
+                mx_plot = float(origin_front[0] + depth_dir[0] * total_d * 0.5)
+                my_plot = float(origin_front[1] + depth_dir[1] * total_d * 0.5)
+                zone_labels_for_plot.append((zid, mx_plot, my_plot))
+                z_num += 1
     else:
         for _, (f, c) in enumerate(classified_items, 1):
             zid = f"Z{len(rows) + 1:02d}"
@@ -1340,7 +1413,8 @@ def _export_focus3(
         writer.writeheader()
         writer.writerows(rows)
 
-    all_pts = [np.asarray(f.vertices, dtype=float) * scale for f in faces if f.vertices]
+    plot_faces = list(structural_faces) + list(audience_faces)
+    all_pts = [_xform_face_pts(f) for f in plot_faces if f.vertices]
     if all_pts:
         stacked = np.vstack(all_pts)
         xmin, ymin = float(stacked[:, 0].min()), float(stacked[:, 1].min())
@@ -1385,7 +1459,7 @@ def _export_focus3(
         gy += grid_step
 
     for f in structural_faces:
-        pts_s = np.asarray(f.vertices, dtype=float) * scale
+        pts_s = _xform_face_pts(f)
         col = layer_color(f.layer)
         if f.layer in ("FLOOR", "STAGE", "BALCONY"):
             for i0, i1, i2 in f.triangles:
@@ -1407,7 +1481,7 @@ def _export_focus3(
             )
 
     for f in audience_faces:
-        pts_s = np.asarray(f.vertices, dtype=float) * scale
+        pts_s = _xform_face_pts(f)
         for i0, i1, i2 in f.triangles:
             ax.fill(
                 [pts_s[i0, 0], pts_s[i1, 0], pts_s[i2, 0]],
@@ -1551,6 +1625,9 @@ def export_for_target(
                 units=eff_units,
                 group_tiers=group_tiers,
                 prefix=prefix,
+                rotate_z_deg=eff_rot,
+                exclude_audience=exclude_audience,
+                audience_offset_in=aud_off_in,
             )
         )
         return written, spec

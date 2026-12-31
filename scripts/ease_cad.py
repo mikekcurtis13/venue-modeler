@@ -83,6 +83,7 @@ class Face:
     outer: List[Point3D]
     layer: str
     holes: List[List[Point3D]] = field(default_factory=list)
+    ensure_planar: bool = True
 
     @property
     def is_audience(self) -> bool:
@@ -165,7 +166,7 @@ def _check_planarity(pts: Sequence[Point3D], tol_in: float = 0.05) -> Tuple[np.n
 
 
 def _is_convex_ccw_2d(pts: Sequence[Point2D], eps: float = 1e-9) -> bool:
-    """Return True if a 2D polygon is strictly convex (all turns same sign)."""
+    """Return True if a 2D polygon is strictly convex (all turns same non-zero sign)."""
     n = len(pts)
     if n < 3:
         return False
@@ -176,7 +177,7 @@ def _is_convex_ccw_2d(pts: Sequence[Point2D], eps: float = 1e-9) -> bool:
         c = pts[(i + 2) % n]
         cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
         if abs(cross) <= eps:
-            continue
+            return False
         if sign == 0.0:
             sign = cross
         elif cross * sign < 0:
@@ -526,11 +527,14 @@ def _write_face_as_polyface(msp, face: Face) -> None:
       ONE polyface entity with internal edges invisible (negative indices), boundary edges
       visible (positive indices), and DXF group codes 71/72 set.
     """
-    pf = msp.add_polyface(dxfattribs={"layer": face.layer})
     outer = face.outer
     holes = face.holes
 
-    origin, normal, _ = _check_planarity(outer, tol_in=0.05)
+    if face.ensure_planar:
+        origin, normal, _ = _check_planarity(outer, tol_in=0.05)
+    else:
+        origin = np.asarray(outer, dtype=float).mean(axis=0)
+        normal = _newell_normal(outer)
     u, v = _plane_basis(normal)
 
     def to_2d(p: Point3D) -> Point2D:
@@ -540,6 +544,7 @@ def _write_face_as_polyface(msp, face: Face) -> None:
     outer_2d = [to_2d(p) for p in outer]
 
     if not holes and (len(outer) == 3 or (len(outer) == 4 and _is_convex_ccw_2d(outer_2d))):
+        pf = msp.add_polyface(dxfattribs={"layer": face.layer})
         pf.append_face(outer, dxfattribs={"layer": face.layer})
         return
 
@@ -569,6 +574,22 @@ def _write_face_as_polyface(msp, face: Face) -> None:
     if not tris:
         return
 
+    valid_tris: List[Tuple[int, int, int]] = []
+    for i0, i1, i2 in tris:
+        p0 = np.array(all_pts_3d[i0])
+        p1 = np.array(all_pts_3d[i1])
+        p2 = np.array(all_pts_3d[i2])
+        tri_n = np.cross(p1 - p0, p2 - p0)
+        if np.linalg.norm(tri_n) < 1e-10:
+            continue
+        if float(tri_n @ normal) < 0:
+            raise ValueError(f"Face on layer '{face.layer}' produced an inverted 3D triangle.")
+        valid_tris.append((i0, i1, i2))
+
+    if not valid_tris:
+        return
+
+    pf = msp.add_polyface(dxfattribs={"layer": face.layer})
     vertex_flags = (
         ezdxf.const.VTX_3D_POLYFACE_MESH_VERTEX | ezdxf.const.VTX_3D_POLYGON_MESH_VERTEX
     )
@@ -583,17 +604,7 @@ def _write_face_as_polyface(msp, face: Face) -> None:
             },
         )
 
-    emitted = 0
-    for i0, i1, i2 in tris:
-        p0 = np.array(all_pts_3d[i0])
-        p1 = np.array(all_pts_3d[i1])
-        p2 = np.array(all_pts_3d[i2])
-        tri_n = np.cross(p1 - p0, p2 - p0)
-        if np.linalg.norm(tri_n) < 1e-10:
-            continue
-        if float(tri_n @ normal) < 0:
-            raise ValueError(f"Face on layer '{face.layer}' produced an inverted 3D triangle.")
-
+    for i0, i1, i2 in valid_tris:
         e01 = (min(i0, i1), max(i0, i1))
         e12 = (min(i1, i2), max(i1, i2))
         e20 = (min(i2, i0), max(i2, i0))
@@ -612,10 +623,9 @@ def _write_face_as_polyface(msp, face: Face) -> None:
             },
         )
         pf.vertices[-1].dxf.flags = face_record_flags
-        emitted += 1
 
     pf.dxf.m_count = len(all_pts_3d)
-    pf.dxf.n_count = emitted
+    pf.dxf.n_count = len(valid_tris)
 
 
 def _version_sort_key(path: Path) -> Tuple[int, ...]:
@@ -1066,7 +1076,7 @@ class RoomModel:
             if float(cur_n @ (ip - origin)) < 0:
                 pts_in.reverse()
 
-        f = Face(outer=pts_in, layer=layer.upper())
+        f = Face(outer=pts_in, layer=layer.upper(), ensure_planar=ensure_planar)
         self.faces.append(f)
         return f
 
@@ -1594,12 +1604,17 @@ class RoomModel:
         Returns `(dxf_path, dwg_path_or_None)`.
         """
         target = Path(dwg_or_dxf_path)
-        if target.suffix.lower() == ".dxf":
+        suffix_l = target.suffix.lower()
+        if suffix_l == ".dxf":
             dxf_path = self.save_dxf(target, weld=weld)
             return dxf_path, None
 
-        dxf_path = target.with_suffix(".dxf")
-        dwg_path = target.with_suffix(".dwg")
+        if suffix_l == ".dwg":
+            dxf_path = target.with_suffix(".dxf")
+            dwg_path = target
+        else:
+            dxf_path = Path(f"{target}.dxf")
+            dwg_path = Path(f"{target}.dwg")
         self.save_dxf(dxf_path, weld=weld)
 
         try:
