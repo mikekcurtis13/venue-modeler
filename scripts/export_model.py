@@ -1,24 +1,40 @@
-"""Multi-target exporter from canonical AFMG EASE 5 room models (DXF/DWG).
+"""Multi-format exporter from canonical AFMG EASE 5 room models (DXF/DWG).
 
 Keeps EASE 5 (R2018, inches, one POLYLINE polyface per flat surface, inward
-normals) as the single canonical source of truth and exports clean, target-
-specific deliverables:
+normals) as the single canonical source of truth and exports clean, quad-
+preserving deliverables by **file format** (plus one-word platform presets):
 
+Primary format targets:
   - ease5 (alias: ease)            R2018 .dxf (+ .dwg via ODA), polyface, inches
-  - fulcrum (alias: fulcrum-one)   R2013 .dxf, 3DFACE (or --polyface), ft/m, +90 deg Z
-  - mapp3d (alias: mapp)           R2013 .dxf, 3DFACE ONLY, ft/m, +90 deg Z (reference)
-  - jbl (alias: venue-synthesis)   R2013 .dxf, 3DFACE, ft/m, 180 deg Z (provisional)
-  - coda (alias: coda-audio)       R2013 .dxf + .obj/.mtl, m/ft, 0 deg Z (provisional)
+                                   (AFMG EASE 5 [verified], Danley in EASE 5)
+  - dxf-3dface (alias: 3dface)     R2013 quad-preserving 3DFACE .dxf with hidden
+                                   internal diagonals (Fulcrum One [verified],
+                                   JBL Venue Synthesis [verified], Meyer Sound
+                                   MAPP 3D [verified], SketchUp Pro, CODA,
+                                   Soundvision DXF, Adamson Blueprint AV)
+  - dxf-polyface (alias: polyface) Optional R2018 triangulated POLYLINE polyface .dxf
+                                   in ft/m (never emits 4-vertex polyface records,
+                                   which Fulcrum One drops)
+  - obj                            Quad-preserving Z-up Wavefront .obj + .mtl
+                                   (SketchUp Pro -> d&b ArrayCalc Exchange .dbacv,
+                                   Danley Direct, Soundvision SU4SV; CODA; CAD)
+  - dae (alias: collada)           Quad-preserving COLLADA 1.4.1 .dae (plain XML)
+                                   (SketchUp Free & Pro, CODA, EV Preview, Fohhn)
   - universal (aliases: sketchup, universal-sketchup)
-                                   R2013 .dxf + .obj/.mtl, ft/m, 0 deg Z
-                                   (clean bridge to SketchUp plugins: d&b ArrayCalc
-                                   Exchange .dbacv, Danley Direct, Soundvision SU4SV,
-                                   Adamson Blueprint AV)
-  - ease-focus-3 (alias: focus3)   Manual-entry CSV + Markdown worksheet + calibrated
-                                   zero-margin top-view PNG underlay
+                                   Bundle: dxf-3dface + .obj/.mtl + .dae
+  - underlay (aliases: worksheet, ease-focus-3, focus3)
+                                   Manual-entry .csv + .md + calibrated zero-margin
+                                   .png plan (AFMG EASE Focus 3 zones, RCF RDShape
+                                   2D basemap)
 
-RCF RDShape is intentionally excluded from automated export until RCF adds
-native 3D venue CAD import (RDShape documents STEP as export-only).
+Convenience platform presets (map to the formats above with default units/rotation):
+  - fulcrum (alias: fulcrum-one)       dxf-3dface, ft, +90 deg Z [verified]
+  - jbl (alias: venue-synthesis)       dxf-3dface, ft, 180 deg Z [verified]
+  - mapp3d (alias: mapp)               dxf-3dface, ft, +90 deg Z [verified]
+  - coda (alias: coda-audio)           dxf-3dface + obj + dae, m, 0 deg Z [provisional]
+
+RCF RDShape is not an automated 3D export target (accepts 2D basemaps only;
+STEP is export-only). Use `--targets underlay` for a scaled RDShape basemap.
 """
 
 from __future__ import annotations
@@ -28,10 +44,11 @@ import csv
 import math
 import re
 import sys
-from collections import defaultdict
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import ezdxf
 import matplotlib
@@ -45,12 +62,26 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from check_model import ExtractedFace, extract_model_faces, layer_color
-from ease_cad import ODANotFoundError, _layer_aci, convert_dxf_to_dwg
+from setup_config import load_config
+from ease_cad import (
+    ODANotFoundError,
+    _is_convex_ccw_2d,
+    _layer_aci,
+    _plane_basis,
+    _signed_area_2d,
+    convert_dxf_to_dwg,
+    triangulate_polygon_2d,
+)
 
 UNIT_SCALE_FROM_IN = {
     "in": 1.0,
     "ft": 1.0 / 12.0,
     "m": 0.0254,
+}
+UNIT_METER_FACTOR = {
+    "in": 0.0254,
+    "ft": 0.3048,
+    "m": 1.0,
 }
 UNIT_INSUNITS = {
     "in": 1,
@@ -77,11 +108,14 @@ class TargetSpec:
     default_rotate_z_deg: float
     dxf_version: str
     formats: Tuple[str, ...]
+    dxf_entity: str  # "polyface" | "3dface" | ""
+    simplify_quads: bool
     status: str
     import_note: str
 
 
 TARGETS: Dict[str, TargetSpec] = {
+    # --- Primary Format Targets ---
     "ease5": TargetSpec(
         canonical="ease5",
         aliases=("ease",),
@@ -89,12 +123,111 @@ TARGETS: Dict[str, TargetSpec] = {
         default_rotate_z_deg=0.0,
         dxf_version="R2018",
         formats=("dxf",),
+        dxf_entity="polyface",
+        simplify_quads=False,
         status="verified",
         import_note=(
             "AFMG EASE 5 (and Danley in EASE 5): import R2018 .dxf/.dwg directly in inches. "
-            "Assign acoustic materials per layer; audience faces sit at floor level."
+            "Preserves canonical T-junction welded polyfaces; assign materials per layer."
         ),
     ),
+    "dxf-polyface": TargetSpec(
+        canonical="dxf-polyface",
+        aliases=("polyface",),
+        default_units="ft",
+        default_rotate_z_deg=0.0,
+        dxf_version="R2018",
+        formats=("dxf",),
+        dxf_entity="polyface",
+        simplify_quads=False,
+        status="generic",
+        import_note=(
+            "Optional R2018 triangulated POLYLINE polyface DXF (for polyface-only tools in "
+            "ft/m; avoids 4-vertex polyface records, which Fulcrum One drops). Use dxf-3dface "
+            "for Fulcrum One, JBL Venue Synthesis, and Meyer Sound MAPP 3D."
+        ),
+    ),
+    "dxf-3dface": TargetSpec(
+        canonical="dxf-3dface",
+        aliases=("3dface",),
+        default_units="ft",
+        default_rotate_z_deg=0.0,
+        dxf_version="R2013",
+        formats=("dxf",),
+        dxf_entity="3dface",
+        simplify_quads=True,
+        status="verified",
+        import_note=(
+            "Quad-preserving R2013 3DFACE DXF with hidden internal diagonals (zero polyfaces, "
+            "blocks, or text). Live-verified in Fulcrum One, JBL Venue Synthesis, and Meyer "
+            "Sound MAPP 3D; also compatible with SketchUp Pro, CODA, Soundvision DXF, and "
+            "Adamson Blueprint AV."
+        ),
+    ),
+    "obj": TargetSpec(
+        canonical="obj",
+        aliases=(),
+        default_units="ft",
+        default_rotate_z_deg=0.0,
+        dxf_version="",
+        formats=("obj",),
+        dxf_entity="",
+        simplify_quads=True,
+        status="generic",
+        import_note=(
+            "Quad-preserving Z-up Wavefront .obj + .mtl grouped by layer. Select matching "
+            "units on import (SketchUp Pro plugin bridge to d&b ArrayCalc .dbacv, Danley "
+            "Direct, Soundvision SU4SV; CODA; general 3D CAD)."
+        ),
+    ),
+    "dae": TargetSpec(
+        canonical="dae",
+        aliases=("collada",),
+        default_units="ft",
+        default_rotate_z_deg=0.0,
+        dxf_version="",
+        formats=("dae",),
+        dxf_entity="",
+        simplify_quads=True,
+        status="generic",
+        import_note=(
+            "Quad-preserving COLLADA 1.4.1 .dae (Z-up, embedded unit factor & layer materials). "
+            "Compatible with SketchUp Free & Pro, CODA System Optimiser, EV Preview, Fohhn Designer."
+        ),
+    ),
+    "universal": TargetSpec(
+        canonical="universal",
+        aliases=("sketchup", "universal-sketchup"),
+        default_units="ft",
+        default_rotate_z_deg=0.0,
+        dxf_version="R2013",
+        formats=("dxf", "obj", "dae"),
+        dxf_entity="3dface",
+        simplify_quads=True,
+        status="generic",
+        import_note=(
+            "Universal / SketchUp bundle (quad-preserving R2013 3DFACE DXF + Z-up OBJ/MTL + "
+            "COLLADA DAE). Bridge SketchUp to d&b ArrayCalc Exchange (.dbacv), Danley Direct, "
+            "Soundvision (SU4SV), or Adamson Blueprint AV."
+        ),
+    ),
+    "underlay": TargetSpec(
+        canonical="underlay",
+        aliases=("worksheet", "ease-focus-3", "focus3"),
+        default_units="ft",
+        default_rotate_z_deg=0.0,
+        dxf_version="",
+        formats=("underlay",),
+        dxf_entity="",
+        simplify_quads=False,
+        status="manual-worksheet",
+        import_note=(
+            "Manual-entry CSV + Markdown worksheet + calibrated zero-margin top-view PNG "
+            "(AFMG EASE Focus 3 Audience Zones/Areas; also doubles as a scaled 2D basemap "
+            "for RCF RDShape, which has no 3D CAD venue import)."
+        ),
+    ),
+    # --- Convenience Platform Presets ---
     "fulcrum": TargetSpec(
         canonical="fulcrum",
         aliases=("fulcrum-one",),
@@ -102,25 +235,13 @@ TARGETS: Dict[str, TargetSpec] = {
         default_rotate_z_deg=90.0,
         dxf_version="R2013",
         formats=("dxf",),
-        status="provisional",
+        dxf_entity="3dface",
+        simplify_quads=True,
+        status="verified",
         import_note=(
-            "Fulcrum One: select matching units (Feet or Meters) on import (+X toward audience, "
-            "+Y stage left). Defaults to 3DFACE (pass --polyface to test POLYMESH). Enable Mapping "
-            "on AUDIENCE layers and verify face normals (use Reverse Faces only if inverted)."
-        ),
-    ),
-    "mapp3d": TargetSpec(
-        canonical="mapp3d",
-        aliases=("mapp",),
-        default_units="ft",
-        default_rotate_z_deg=90.0,
-        dxf_version="R2013",
-        formats=("dxf",),
-        status="provisional",
-        import_note=(
-            "Meyer Sound MAPP 3D: drawing reference ONLY (R2013 3DFACE, zero polyfaces/blocks/text). "
-            "Select matching Distance Unit on import, verify scale with Distance Tape Measure, "
-            "and build/offset prediction planes with ear height inside MAPP 3D."
+            "Fulcrum One (preset -> dxf-3dface, ft, +90 deg Z). Leave 'Import polylines as "
+            "faces' OFF, select matching units (+X toward audience), and enable Mapping on "
+            "AUDIENCE layers. Clean 4-vertex quads."
         ),
     ),
     "jbl": TargetSpec(
@@ -130,10 +251,28 @@ TARGETS: Dict[str, TargetSpec] = {
         default_rotate_z_deg=180.0,
         dxf_version="R2013",
         formats=("dxf",),
-        status="provisional",
+        dxf_entity="3dface",
+        simplify_quads=True,
+        status="verified",
         import_note=(
-            "JBL Venue Synthesis (provisional orientation — verify on first import): "
-            "match project units (Feet or Meters), rotated 180 deg Z so +Y faces audience."
+            "JBL Venue Synthesis (preset -> dxf-3dface, ft, 180 deg Z so +Y faces audience): "
+            "match project units on import; clean quads with hidden internal diagonals."
+        ),
+    ),
+    "mapp3d": TargetSpec(
+        canonical="mapp3d",
+        aliases=("mapp",),
+        default_units="ft",
+        default_rotate_z_deg=90.0,
+        dxf_version="R2013",
+        formats=("dxf",),
+        dxf_entity="3dface",
+        simplify_quads=True,
+        status="verified",
+        import_note=(
+            "Meyer Sound MAPP 3D (preset -> dxf-3dface, ft, +90 deg Z; drawing reference ONLY). "
+            "Select matching Distance Unit on import, verify with Distance Tape Measure, and "
+            "add prediction planes/ear offset inside MAPP 3D."
         ),
     ),
     "coda": TargetSpec(
@@ -142,39 +281,13 @@ TARGETS: Dict[str, TargetSpec] = {
         default_units="m",
         default_rotate_z_deg=0.0,
         dxf_version="R2013",
-        formats=("dxf", "obj"),
+        formats=("dxf", "obj", "dae"),
+        dxf_entity="3dface",
+        simplify_quads=True,
         status="provisional",
         import_note=(
-            "CODA Audio System Optimiser (provisional — verify venue import support, units, "
-            "and axis orientation in your version): exported in meters with DXF + OBJ/MTL."
-        ),
-    ),
-    "universal": TargetSpec(
-        canonical="universal",
-        aliases=("sketchup", "universal-sketchup"),
-        default_units="ft",
-        default_rotate_z_deg=0.0,
-        dxf_version="R2013",
-        formats=("dxf", "obj"),
-        status="generic",
-        import_note=(
-            "Universal / SketchUp (R2013 3DFACE DXF + Z-up OBJ/MTL grouped by layer): "
-            "select matching units on import. Use SketchUp plugins to bridge to d&b ArrayCalc "
-            "Exchange (.dbacv), Danley Direct, L-Acoustics Soundvision (SU4SV), or Adamson Blueprint AV."
-        ),
-    ),
-    "ease-focus-3": TargetSpec(
-        canonical="ease-focus-3",
-        aliases=("focus3",),
-        default_units="ft",
-        default_rotate_z_deg=0.0,
-        dxf_version="",
-        formats=("focus3",),
-        status="manual-worksheet",
-        import_note=(
-            "AFMG EASE Focus 3 (distinct from EASE 5 — Focus 3 has NO 3D DXF import): "
-            "import <stem>_ease_focus_3_plan.png as a Top View Background Picture using the exact "
-            "extents in the .md worksheet, then enter each Rectangle/Trapezoid Zone and Area profile."
+            "CODA Audio System Optimiser (preset -> dxf-3dface + obj + dae, meters — verify "
+            "venue import support, units, and axis orientation in your version)."
         ),
     ),
 }
@@ -194,8 +307,244 @@ def resolve_target(name: str) -> TargetSpec:
     return TARGETS[_ALIAS_MAP[key]]
 
 
+# ---------------------------------------------------------------------------
+# Quad-Preserving & Collinear-Collapsing Polygon Simplifier (non-EASE exports)
+# ---------------------------------------------------------------------------
+
+def _collapse_collinear_3d(
+    ring: List[int],
+    verts: Sequence[Tuple[float, float, float]],
+    tol: float = 1e-4,
+) -> List[int]:
+    """Remove vertices that lie strictly along straight 3D edges (e.g. T-junction welds)."""
+    if len(ring) <= 3:
+        return list(ring)
+    cur = list(ring)
+    changed = True
+    while changed and len(cur) > 3:
+        changed = False
+        nxt: List[int] = []
+        n = len(cur)
+        for i in range(n):
+            p0 = np.asarray(verts[cur[(i - 1) % n]], dtype=float)
+            p1 = np.asarray(verts[cur[i]], dtype=float)
+            p2 = np.asarray(verts[cur[(i + 1) % n]], dtype=float)
+            v1 = p1 - p0
+            v2 = p2 - p1
+            l1 = float(np.linalg.norm(v1))
+            l2 = float(np.linalg.norm(v2))
+            if l1 < 1e-6 or l2 < 1e-6:
+                changed = True
+                continue
+            cross_norm = float(np.linalg.norm(np.cross(v1, v2))) / (l1 * l2)
+            dot = float(np.dot(v1, v2)) / (l1 * l2)
+            if cross_norm < tol and dot > 0.0:
+                changed = True
+                continue
+            nxt.append(cur[i])
+        if len(nxt) >= 3:
+            cur = nxt
+        else:
+            break
+    return cur
+
+
+def _extract_cycles_from_edges(
+    boundary_edges: Sequence[Tuple[int, int]],
+    verts: Sequence[Tuple[float, float, float]],
+) -> List[List[int]]:
+    """Trace all closed directed boundary cycles from half-edges."""
+    if not boundary_edges:
+        return []
+    nxt_map: Dict[int, List[int]] = defaultdict(list)
+    for a, b in boundary_edges:
+        nxt_map[a].append(b)
+
+    visited: Set[Tuple[int, int]] = set()
+    cycles: List[List[int]] = []
+    limit = len(boundary_edges) + 4
+    for a, b in boundary_edges:
+        if (a, b) in visited:
+            continue
+        ring: List[int] = [a]
+        ca, cb = a, b
+        steps = 0
+        closed = False
+        while steps < limit:
+            visited.add((ca, cb))
+            if cb == a:
+                closed = True
+                break
+            ring.append(cb)
+            cands = [c for c in nxt_map.get(cb, []) if (cb, c) not in visited]
+            if not cands:
+                break
+            ca, cb = cb, cands[0]
+            steps += 1
+        if closed and len(ring) >= 3:
+            cycles.append(ring)
+    return cycles
+
+
+def _quad_min_angle_cos(q_2d: Sequence[Tuple[float, float]]) -> float:
+    """Return max |cos(theta)| across the 4 corners (0.0 = perfect rectangle)."""
+    worst = 0.0
+    for i in range(4):
+        a = q_2d[(i - 1) % 4]
+        b = q_2d[i]
+        c = q_2d[(i + 1) % 4]
+        v1 = (a[0] - b[0], a[1] - b[1])
+        v2 = (c[0] - b[0], c[1] - b[1])
+        l1 = math.hypot(*v1)
+        l2 = math.hypot(*v2)
+        if l1 < 1e-9 or l2 < 1e-9:
+            return 1.0
+        cos_t = abs((v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2))
+        if cos_t > worst:
+            worst = cos_t
+    return worst
+
+
+def _merge_triangles_to_quads(
+    triangles: Sequence[Tuple[int, int, int]],
+    verts_3d: Sequence[Tuple[float, float, float]],
+    normal: np.ndarray,
+) -> List[List[int]]:
+    """Greedily merge pairs of triangles sharing an internal edge into strictly convex quads.
+
+    Prioritizes merges closest to rectangles (smallest max |cos(corner_angle)|).
+    Preserves exact vertex winding and total area.
+    """
+    if len(triangles) <= 1:
+        return [list(t) for t in triangles]
+
+    arr = np.asarray(verts_3d, dtype=float)
+    origin = arr.mean(axis=0)
+    u, v = _plane_basis(normal)
+    pts_2d = [(float((p - origin) @ u), float((p - origin) @ v)) for p in arr]
+
+    # Map directed half-edge (a, b) -> list of triangle indices
+    active: Dict[int, Tuple[int, int, int]] = {i: t for i, t in enumerate(triangles)}
+    he_to_tri: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for ti, (a, b, c) in active.items():
+        he_to_tri[(a, b)].append(ti)
+        he_to_tri[(b, c)].append(ti)
+        he_to_tri[(c, a)].append(ti)
+
+    # Candidate pairs sharing opposite half-edges (a, b) and (b, a)
+    candidates: List[Tuple[float, int, int, List[int]]] = []
+    seen_pairs: Set[Tuple[int, int]] = set()
+    for (a, b), t_list in he_to_tri.items():
+        rev_list = he_to_tri.get((b, a))
+        if not rev_list:
+            continue
+        for ti in t_list:
+            for tj in rev_list:
+                if ti >= tj or (ti, tj) in seen_pairs:
+                    continue
+                t1 = active[ti]
+                t2 = active[tj]
+                opp1 = [x for x in t1 if x != a and x != b]
+                opp2 = [x for x in t2 if x != a and x != b]
+                if len(opp1) != 1 or len(opp2) != 1 or opp1[0] == opp2[0]:
+                    continue
+                # Preserve original CCW winding: t1 has (a -> b -> c), t2 has (b -> a -> d)
+                # Merged quad order: (a, d, b, c)
+                c = opp1[0]
+                d = opp2[0]
+                quad_idx = [a, d, b, c]
+                q2 = [pts_2d[k] for k in quad_idx]
+                if _signed_area_2d(q2) <= 0.0:
+                    continue
+                if not _is_convex_ccw_2d(q2, eps=1e-6):
+                    continue
+                score = _quad_min_angle_cos(q2)
+                candidates.append((score, ti, tj, quad_idx))
+                seen_pairs.add((ti, tj))
+
+    candidates.sort(key=lambda item: item[0])
+    merged_tris: Set[int] = set()
+    out_polys: List[List[int]] = []
+    for _, ti, tj, quad_idx in candidates:
+        if ti in merged_tris or tj in merged_tris:
+            continue
+        merged_tris.add(ti)
+        merged_tris.add(tj)
+        out_polys.append(quad_idx)
+
+    for ti, tri in active.items():
+        if ti not in merged_tris:
+            out_polys.append(list(tri))
+
+    return out_polys
+
+
+def _face_to_clean_polygons(
+    face: ExtractedFace,
+) -> Tuple[List[List[int]], List[Tuple[float, float, float]], Set[Tuple[int, int]]]:
+    """Return (polygons_idx, verts_3d, boundary_undirected_edges) for non-EASE export.
+
+    - Collapses collinear T-junction vertices on simple single-loop faces.
+    - Emits 4-vertex convex quads whenever possible (rectangles, trapezoids, walls,
+      floors, ceilings, stage, glass, audience) and clean triangle+quad splits on
+      5+ corner gable walls and faces with holes.
+    - Preserves exact original plane, normal/winding, and surface area.
+    """
+    verts = list(face.vertices)
+    cycles = _extract_cycles_from_edges(face.boundary_edges, verts)
+
+    # Compute undirected boundary edges from original true boundary
+    orig_b_set: Set[Tuple[int, int]] = {(min(a, b), max(a, b)) for a, b in face.boundary_edges}
+
+    # Fast path: single outer loop (no holes)
+    if len(cycles) == 1:
+        simp = _collapse_collinear_3d(cycles[0], verts)
+        simp_b_set: Set[Tuple[int, int]] = {
+            (min(simp[i], simp[(i + 1) % len(simp)]), max(simp[i], simp[(i + 1) % len(simp)]))
+            for i in range(len(simp))
+        }
+        if len(simp) == 3:
+            return [simp], verts, simp_b_set
+
+        arr_s = np.asarray([verts[i] for i in simp], dtype=float)
+        orig = arr_s.mean(axis=0)
+        u, v = _plane_basis(face.normal)
+        pts_2d = [(float((p - orig) @ u), float((p - orig) @ v)) for p in arr_s]
+
+        if len(simp) == 4 and _signed_area_2d(pts_2d) > 0.0 and _is_convex_ccw_2d(pts_2d, eps=1e-6):
+            return [simp], verts, simp_b_set
+
+        # 5+ vertices or concave quad -> triangulate simplified ring & greedily merge to quads
+        try:
+            rev = False
+            work_2d = list(pts_2d)
+            work_idx = list(simp)
+            if _signed_area_2d(work_2d) < 0.0:
+                work_2d.reverse()
+                work_idx.reverse()
+                rev = True
+            tris_local = triangulate_polygon_2d(work_2d)
+            tris_global = []
+            for i0, i1, i2 in tris_local:
+                g = (work_idx[i0], work_idx[i1], work_idx[i2])
+                tris_global.append((g[0], g[2], g[1]) if rev else g)
+            polys = _merge_triangles_to_quads(tris_global, verts, face.normal)
+            if polys:
+                return polys, verts, simp_b_set
+        except Exception:
+            pass
+
+    # Multi-cycle (with holes) or fallback: merge face.triangles greedily across internal edges
+    polys = _merge_triangles_to_quads(face.triangles, verts, face.normal)
+    return polys, verts, orig_b_set
+
+
+# ---------------------------------------------------------------------------
+# Coordinate Transform & File Writers
+# ---------------------------------------------------------------------------
+
 def _sanitize_material_name(name: str, used: Dict[str, str]) -> str:
-    """Return a collision-safe ASCII OBJ/MTL material identifier."""
+    """Return a collision-safe ASCII OBJ/MTL/DAE material identifier."""
     base = re.sub(r"[^A-Za-z0-9_]+", "_", name.strip().upper()).strip("_") or "SURFACE"
     cand = base
     idx = 2
@@ -247,6 +596,7 @@ def _write_dxf_3dface(
     rotate_z_deg: float,
     exclude_audience: bool,
     audience_offset_in: float,
+    simplify_quads: bool = True,
 ) -> Path:
     scale = UNIT_SCALE_FROM_IN[units]
     doc = ezdxf.new(dxf_version)
@@ -263,16 +613,49 @@ def _write_dxf_3dface(
             if f.layer not in doc.layers:
                 doc.layers.add(f.layer, color=_layer_aci(f.layer))
         z_off = audience_offset_in if f.is_audience else 0.0
+
+        if simplify_quads:
+            polys, verts_in, b_set = _face_to_clean_polygons(f)
+        else:
+            polys = [list(t) for t in f.triangles]
+            verts_in = f.vertices
+            b_set = {(min(a, b), max(a, b)) for a, b in f.boundary_edges}
+
         pts = _rotate_and_scale_pts(
-            f.vertices,
+            verts_in,
             rotate_z_deg=rotate_z_deg,
             scale=scale,
             audience_offset_in=z_off,
         )
-        for i0, i1, i2 in f.triangles:
-            p0, p1, p2 = pts[i0], pts[i1], pts[i2]
-            # Per Autodesk DXF spec, triangular 3DFACE repeats vertex 3 as vertex 4
-            msp.add_3dface([p0, p1, p2, p2], dxfattribs={"layer": f.layer})
+        for poly in polys:
+            invis = 0
+            if len(poly) == 4:
+                i0, i1, i2, i3 = poly
+                if (min(i0, i1), max(i0, i1)) not in b_set:
+                    invis |= 1
+                if (min(i1, i2), max(i1, i2)) not in b_set:
+                    invis |= 2
+                if (min(i2, i3), max(i2, i3)) not in b_set:
+                    invis |= 4
+                if (min(i3, i0), max(i3, i0)) not in b_set:
+                    invis |= 8
+                msp.add_3dface(
+                    [pts[i0], pts[i1], pts[i2], pts[i3]],
+                    dxfattribs={"layer": f.layer, "invisible": invis},
+                )
+            else:
+                i0, i1, i2 = poly[:3]
+                if (min(i0, i1), max(i0, i1)) not in b_set:
+                    invis |= 1
+                if (min(i1, i2), max(i1, i2)) not in b_set:
+                    invis |= 2
+                if (min(i2, i0), max(i2, i0)) not in b_set:
+                    invis |= 8
+                # Per Autodesk DXF spec, triangular 3DFACE repeats vertex 3 as vertex 4
+                msp.add_3dface(
+                    [pts[i0], pts[i1], pts[i2], pts[i2]],
+                    dxfattribs={"layer": f.layer, "invisible": invis},
+                )
 
     doc.audit()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -289,8 +672,9 @@ def _write_dxf_polyface(
     rotate_z_deg: float,
     exclude_audience: bool,
     audience_offset_in: float,
+    simplify_quads: bool = False,
 ) -> Path:
-    """Write extracted polyfaces directly (used for ease5 or optional fulcrum --polyface)."""
+    """Write POLYLINE polyface entities (exact canonical when simplify_quads=False)."""
     scale = UNIT_SCALE_FROM_IN[units]
     doc = ezdxf.new(dxf_version)
     doc.header["$INSUNITS"] = UNIT_INSUNITS[units]
@@ -312,30 +696,64 @@ def _write_dxf_polyface(
                 doc.layers.add(f.layer, color=_layer_aci(f.layer))
 
         z_off = audience_offset_in if f.is_audience else 0.0
+        if simplify_quads:
+            raw_polys, raw_verts, b_set = _face_to_clean_polygons(f)
+            # Re-index to keep only vertices actually referenced after collinear collapse
+            remap: Dict[int, int] = {}
+            compact_verts: List[Tuple[float, float, float]] = []
+            polys: List[List[int]] = []
+            for poly in raw_polys:
+                np_poly: List[int] = []
+                for idx in poly:
+                    if idx not in remap:
+                        remap[idx] = len(compact_verts)
+                        compact_verts.append(raw_verts[idx])
+                    np_poly.append(remap[idx])
+                polys.append(np_poly)
+            boundary_set = {
+                (min(remap[a], remap[b]), max(remap[a], remap[b]))
+                for a, b in b_set
+                if a in remap and b in remap
+            }
+            verts_in = compact_verts
+        else:
+            polys = [list(t) for t in f.triangles]
+            verts_in = f.vertices
+            boundary_set = {(min(a, b), max(a, b)) for a, b in f.boundary_edges}
+
         pts = _rotate_and_scale_pts(
-            f.vertices,
+            verts_in,
             rotate_z_deg=rotate_z_deg,
             scale=scale,
             audience_offset_in=z_off,
         )
-        boundary_set = {(min(a, b), max(a, b)) for a, b in f.boundary_edges}
         pf = msp.add_polyface(dxfattribs={"layer": f.layer})
         for pt in pts:
             pf.append_vertex(pt, dxfattribs={"layer": f.layer, "flags": vertex_flags})
-        for i0, i1, i2 in f.triangles:
-            e01 = (min(i0, i1), max(i0, i1))
-            e12 = (min(i1, i2), max(i1, i2))
-            e20 = (min(i2, i0), max(i2, i0))
-            v0 = (i0 + 1) if e01 in boundary_set else -(i0 + 1)
-            v1 = (i1 + 1) if e12 in boundary_set else -(i1 + 1)
-            v2 = (i2 + 1) if e20 in boundary_set else -(i2 + 1)
-            pf.append_vertex(
-                (0.0, 0.0, 0.0),
-                dxfattribs={"layer": f.layer, "vtx0": v0, "vtx1": v1, "vtx2": v2},
-            )
+
+        for poly in polys:
+            if len(poly) == 4:
+                i0, i1, i2, i3 = poly
+                dxf_rec = {
+                    "layer": f.layer,
+                    "vtx0": (i0 + 1) if (min(i0, i1), max(i0, i1)) in boundary_set else -(i0 + 1),
+                    "vtx1": (i1 + 1) if (min(i1, i2), max(i1, i2)) in boundary_set else -(i1 + 1),
+                    "vtx2": (i2 + 1) if (min(i2, i3), max(i2, i3)) in boundary_set else -(i2 + 1),
+                    "vtx3": (i3 + 1) if (min(i3, i0), max(i3, i0)) in boundary_set else -(i3 + 1),
+                }
+            else:
+                i0, i1, i2 = poly[:3]
+                dxf_rec = {
+                    "layer": f.layer,
+                    "vtx0": (i0 + 1) if (min(i0, i1), max(i0, i1)) in boundary_set else -(i0 + 1),
+                    "vtx1": (i1 + 1) if (min(i1, i2), max(i1, i2)) in boundary_set else -(i1 + 1),
+                    "vtx2": (i2 + 1) if (min(i2, i0), max(i2, i0)) in boundary_set else -(i2 + 1),
+                }
+            pf.append_vertex((0.0, 0.0, 0.0), dxfattribs=dxf_rec)
             pf.vertices[-1].dxf.flags = face_record_flags
+
         pf.dxf.m_count = len(pts)
-        pf.dxf.n_count = len(f.triangles)
+        pf.dxf.n_count = len(polys)
 
     doc.audit()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -352,13 +770,12 @@ def _write_obj_mtl(
     exclude_audience: bool,
     audience_offset_in: float,
 ) -> Tuple[Path, Path]:
-    """Write Z-up Wavefront .obj + companion .mtl grouped by sanitized layer name."""
+    """Write quad-preserving Z-up Wavefront .obj + companion .mtl grouped by layer."""
     scale = UNIT_SCALE_FROM_IN[units]
     mtl_path = obj_path.with_suffix(".mtl")
     obj_path.parent.mkdir(parents=True, exist_ok=True)
 
     used_mat: Dict[str, str] = {}
-    layer_to_mat: Dict[str, str] = {}
     by_layer: Dict[str, List[ExtractedFace]] = defaultdict(list)
     for f in faces:
         if exclude_audience and f.is_audience:
@@ -380,7 +797,6 @@ def _write_obj_mtl(
     next_v_idx = 1  # OBJ vertex indices are 1-based global
     for layer in sorted(by_layer.keys()):
         mat = _sanitize_material_name(layer, used_mat)
-        layer_to_mat[layer] = mat
         r, g, b = _hex_to_rgb01(layer_color(layer))
         mtl_lines.extend([
             f"newmtl {mat}",
@@ -395,8 +811,9 @@ def _write_obj_mtl(
         obj_lines.append(f"usemtl {mat}")
         for f in by_layer[layer]:
             z_off = audience_offset_in if f.is_audience else 0.0
+            polys, verts_in, _ = _face_to_clean_polygons(f)
             pts = _rotate_and_scale_pts(
-                f.vertices,
+                verts_in,
                 rotate_z_deg=rotate_z_deg,
                 scale=scale,
                 audience_offset_in=z_off,
@@ -404,8 +821,9 @@ def _write_obj_mtl(
             base_idx = next_v_idx
             for px, py, pz in pts:
                 obj_lines.append(f"v {px:.6f} {py:.6f} {pz:.6f}")
-            for i0, i1, i2 in f.triangles:
-                obj_lines.append(f"f {base_idx + i0} {base_idx + i1} {base_idx + i2}")
+            for poly in polys:
+                idxs = " ".join(str(base_idx + i) for i in poly)
+                obj_lines.append(f"f {idxs}")
             next_v_idx += len(pts)
         obj_lines.append("")
 
@@ -414,48 +832,129 @@ def _write_obj_mtl(
     return obj_path, mtl_path
 
 
+def _write_collada_dae(
+    faces: Sequence[ExtractedFace],
+    dae_path: Path,
+    *,
+    units: str,
+    rotate_z_deg: float,
+    exclude_audience: bool,
+    audience_offset_in: float,
+) -> Path:
+    """Write a zero-dependency quad-preserving COLLADA 1.4.1 (.dae) file (Z-up)."""
+    scale = UNIT_SCALE_FROM_IN[units]
+    unit_meter = UNIT_METER_FACTOR[units]
+    dae_path.parent.mkdir(parents=True, exist_ok=True)
+
+    ns = "http://www.collada.org/2005/11/COLLADASchema"
+    ET.register_namespace("", ns)
+
+    def _el(parent, tag: str, attrib: Optional[Dict[str, str]] = None, text: Optional[str] = None):
+        node = ET.SubElement(parent, f"{{{ns}}}{tag}", attrib or {})
+        if text is not None:
+            node.text = text
+        return node
+
+    root = ET.Element(f"{{{ns}}}COLLADA", {"version": "1.4.1"})
+    asset = _el(root, "asset")
+    _el(asset, "unit", {"name": UNIT_LONG_NAME[units], "meter": f"{unit_meter:g}"})
+    _el(asset, "up_axis", text="Z_UP")
+
+    lib_effects = _el(root, "library_effects")
+    lib_mats = _el(root, "library_materials")
+    lib_geoms = _el(root, "library_geometries")
+    lib_scenes = _el(root, "library_visual_scenes")
+    vscene = _el(lib_scenes, "visual_scene", {"id": "Scene", "name": "Scene"})
+
+    used_mat: Dict[str, str] = {}
+    by_layer: Dict[str, List[ExtractedFace]] = defaultdict(list)
+    for f in faces:
+        if exclude_audience and f.is_audience:
+            continue
+        by_layer[f.layer].append(f)
+
+    for layer in sorted(by_layer.keys()):
+        mat_id = _sanitize_material_name(layer, used_mat)
+        eff_id = f"{mat_id}-effect"
+        geom_id = f"{mat_id}-mesh"
+        r, g, b = _hex_to_rgb01(layer_color(layer))
+        alpha = 0.45 if layer == "GLASS" else 1.0
+
+        eff = _el(lib_effects, "effect", {"id": eff_id})
+        prof = _el(eff, "profile_COMMON")
+        tech = _el(prof, "technique", {"sid": "common"})
+        lambert = _el(tech, "lambert")
+        diff = _el(lambert, "diffuse")
+        _el(diff, "color", text=f"{r:.4f} {g:.4f} {b:.4f} {alpha:.4f}")
+
+        mat = _el(lib_mats, "material", {"id": mat_id, "name": mat_id})
+        _el(mat, "instance_effect", {"url": f"#{eff_id}"})
+
+        pos_vals: List[str] = []
+        vcounts: List[str] = []
+        p_idxs: List[str] = []
+        v_base = 0
+        for f in by_layer[layer]:
+            z_off = audience_offset_in if f.is_audience else 0.0
+            polys, verts_in, _ = _face_to_clean_polygons(f)
+            pts = _rotate_and_scale_pts(
+                verts_in,
+                rotate_z_deg=rotate_z_deg,
+                scale=scale,
+                audience_offset_in=z_off,
+            )
+            for px, py, pz in pts:
+                pos_vals.append(f"{px:.6f} {py:.6f} {pz:.6f}")
+            for poly in polys:
+                vcounts.append(str(len(poly)))
+                p_idxs.extend(str(v_base + i) for i in poly)
+            v_base += len(pts)
+
+        geom = _el(lib_geoms, "geometry", {"id": geom_id, "name": mat_id})
+        mesh = _el(geom, "mesh")
+        src = _el(mesh, "source", {"id": f"{geom_id}-positions"})
+        _el(src, "float_array", {"id": f"{geom_id}-positions-array", "count": str(v_base * 3)}, " ".join(pos_vals))
+        tc = _el(src, "technique_common")
+        acc = _el(tc, "accessor", {"source": f"#{geom_id}-positions-array", "count": str(v_base), "stride": "3"})
+        _el(acc, "param", {"name": "X", "type": "float"})
+        _el(acc, "param", {"name": "Y", "type": "float"})
+        _el(acc, "param", {"name": "Z", "type": "float"})
+
+        verts_el = _el(mesh, "vertices", {"id": f"{geom_id}-vertices"})
+        _el(verts_el, "input", {"semantic": "POSITION", "source": f"#{geom_id}-positions"})
+
+        polylist = _el(mesh, "polylist", {"material": mat_id, "count": str(len(vcounts))})
+        _el(polylist, "input", {"semantic": "VERTEX", "source": f"#{geom_id}-vertices", "offset": "0"})
+        _el(polylist, "vcount", text=" ".join(vcounts))
+        _el(polylist, "p", text=" ".join(p_idxs))
+
+        node = _el(vscene, "node", {"id": mat_id, "name": mat_id, "type": "NODE"})
+        inst_g = _el(node, "instance_geometry", {"url": f"#{geom_id}"})
+        bind_m = _el(inst_g, "bind_material")
+        tc_m = _el(bind_m, "technique_common")
+        _el(tc_m, "instance_material", {"symbol": mat_id, "target": f"#{mat_id}"})
+
+    scene = _el(root, "scene")
+    _el(scene, "instance_visual_scene", {"url": "#Scene"})
+
+    tree = ET.ElementTree(root)
+    ET.indent(tree, space="  ")
+    tree.write(str(dae_path), encoding="utf-8", xml_declaration=True)
+    return dae_path
+
+
 # ---------------------------------------------------------------------------
-# EASE Focus 3 Manual-Entry Worksheet & Calibrated Top-View PNG Underlay
+# EASE Focus 3 / RDShape Manual-Entry Worksheet & Calibrated PNG Underlay
 # ---------------------------------------------------------------------------
 
 def _trace_outer_ring_indices(face: ExtractedFace) -> Optional[List[int]]:
     """Trace the single outer boundary ring vertex index sequence from directed edges."""
-    if not face.boundary_edges:
-        return None
-    nxt: Dict[int, List[int]] = defaultdict(list)
-    for a, b in face.boundary_edges:
-        nxt[a].append(b)
-
-    # Walk all closed cycles and pick the one with largest 2D footprint area
-    visited_edges = set()
-    cycles: List[List[int]] = []
-    for a, b in face.boundary_edges:
-        if (a, b) in visited_edges:
-            continue
-        ring: List[int] = [a]
-        cur_a, cur_b = a, b
-        steps = 0
-        limit = len(face.boundary_edges) + 2
-        while steps < limit:
-            visited_edges.add((cur_a, cur_b))
-            if cur_b == a:
-                break
-            ring.append(cur_b)
-            candidates = [c for c in nxt.get(cur_b, []) if (cur_b, c) not in visited_edges]
-            if not candidates:
-                ring = []
-                break
-            cur_a, cur_b = cur_b, candidates[0]
-            steps += 1
-        if len(ring) >= 3:
-            cycles.append(ring)
-
+    cycles = _extract_cycles_from_edges(face.boundary_edges, face.vertices)
     if not cycles:
         return None
     if len(cycles) == 1:
         return _collapse_collinear_2d(cycles[0], face.vertices)
 
-    # Pick largest XY-area cycle
     def _xy_area(ring: List[int]) -> float:
         pts = [face.vertices[i] for i in ring]
         s = 0.0
@@ -498,10 +997,8 @@ def _focus3_orientation_deg(fx: float, fy: float) -> float:
     """Convert unit facing vector (fx, fy) into EASE Focus 3 orientation angle.
 
     Per EASE Focus 3 User's Guide §2.4: 0 deg = facing left (-X).
-    Increasing CCW angles rotate toward -Y (90 deg), +X (180 deg), +Y (270/-90 deg).
     """
     ang = math.degrees(math.atan2(fy, fx)) - 180.0
-    # Normalize to (-180, 180]
     while ang <= -180.0:
         ang += 360.0
     while ang > 180.0:
@@ -514,11 +1011,7 @@ def _classify_quad_for_focus3(
     *,
     tol_len: float,
 ) -> Optional[Dict[str, Any]]:
-    """Classify a 4-point audience polygon as Rectangle or symmetric Trapezoid.
-
-    Returns None when the quad is skewed/asymmetric/non-trapezoidal so the caller
-    never silently substitutes a bounding rectangle.
-    """
+    """Classify a 4-point audience polygon as Rectangle or symmetric Trapezoid."""
     if len(pts_scaled) != 4:
         return None
 
@@ -529,7 +1022,6 @@ def _classify_quad_for_focus3(
         ln = float(np.linalg.norm(v))
         return v / ln if ln > 1e-6 else None
 
-    # Find pair(s) of parallel opposite edges: (0-1, 2-3) or (1-2, 3-0)
     pairs = [((0, 1), (3, 2)), ((1, 2), (0, 3))]
     parallel_pairs = []
     for (a0, a1), (b0, b1) in pairs:
@@ -543,44 +1035,30 @@ def _classify_quad_for_focus3(
     if not parallel_pairs:
         return None
 
-    # Prefer the pair whose midpoints are closest in direction to stage origin (0, 0)
     def _mid(idxs: Tuple[int, int]) -> np.ndarray:
-        p = np.asarray(pts_scaled[idxs[0]], dtype=float)
-        q = np.asarray(pts_scaled[idxs[1]], dtype=float)
-        return 0.5 * (p + q)
+        return 0.5 * (np.asarray(pts_scaled[idxs[0]], dtype=float) + np.asarray(pts_scaled[idxs[1]], dtype=float))
 
     def _pair_score(pair: Tuple[Tuple[int, int], Tuple[int, int]]) -> float:
-        m0 = _mid(pair[0])[:2]
-        m1 = _mid(pair[1])[:2]
-        d = m0 - m1
+        d = _mid(pair[0])[:2] - _mid(pair[1])[:2]
         dn = float(np.linalg.norm(d))
-        if dn < 1e-6:
-            return 0.0
-        # Alignment with +Y (canonical stage direction)
-        return abs(float(d[1] / dn))
+        return abs(float(d[1] / dn)) if dn >= 1e-6 else 0.0
 
     (e0, e1) = max(parallel_pairs, key=_pair_score)
     m0 = _mid(e0)
     m1 = _mid(e1)
 
-    # Choose the edge closer to origin (0, 0) as front (tie-break: higher Y closer to stage)
     r0 = float(np.hypot(m0[0], m0[1]))
     r1 = float(np.hypot(m1[0], m1[1]))
     if r0 < r1 - 1e-6:
-        front_edge, back_edge = e0, e1
-        front_mid, back_mid = m0, m1
+        front_edge, back_edge, front_mid, back_mid = e0, e1, m0, m1
     elif r1 < r0 - 1e-6:
-        front_edge, back_edge = e1, e0
-        front_mid, back_mid = m1, m0
+        front_edge, back_edge, front_mid, back_mid = e1, e0, m1, m0
     elif m0[1] >= m1[1]:
-        front_edge, back_edge = e0, e1
-        front_mid, back_mid = m0, m1
+        front_edge, back_edge, front_mid, back_mid = e0, e1, m0, m1
     else:
-        front_edge, back_edge = e1, e0
-        front_mid, back_mid = m1, m0
+        front_edge, back_edge, front_mid, back_mid = e1, e0, m1, m0
 
-    # Symmetry check: line joining front_mid -> back_mid must be perpendicular to front edge
-    axis_2d = front_mid[:2] - back_mid[:2]  # facing direction: back -> front (toward stage)
+    axis_2d = front_mid[:2] - back_mid[:2]
     depth = float(np.linalg.norm(axis_2d))
     if depth <= 1e-6:
         return None
@@ -592,14 +1070,10 @@ def _classify_quad_for_focus3(
     back_w = float(np.linalg.norm(back_vec))
     front_u = front_vec / max(front_w, 1e-9)
 
-    perp_err = abs(float(np.dot(front_u, facing_u)))
-    if perp_err > 0.03:
-        # Skewed non-isosceles quad — do not pretend it is a Focus 3 symmetric Trapezoid
+    if abs(float(np.dot(front_u, facing_u))) > 0.03:
         return None
 
-    is_rect = abs(front_w - back_w) <= tol_len
-    shape = "Rectangle" if is_rect else "Trapezoid"
-
+    shape = "Rectangle" if abs(front_w - back_w) <= tol_len else "Trapezoid"
     start_z = float(front_mid[2])
     end_z = float(back_mid[2])
     rise = end_z - start_z
@@ -633,24 +1107,24 @@ def _export_focus3(
     *,
     units: str,
     group_tiers: bool = False,
+    prefix: str = "ease_focus_3",
 ) -> List[Path]:
-    """Export EASE Focus 3 manual-entry worksheet (CSV + MD) and calibrated PNG underlay."""
+    """Export manual-entry worksheet (CSV + MD) and calibrated zero-margin PNG underlay."""
     if units not in ("ft", "m"):
-        raise ValueError("EASE Focus 3 export supports --units ft or m.")
+        raise ValueError("Worksheet/underlay export supports --units ft or m.")
     scale = UNIT_SCALE_FROM_IN[units]
     tol_len = 0.05 if units == "ft" else 0.015
     seated_ear = 4.0 if units == "ft" else 1.2
     standing_ear = 5.6 if units == "ft" else 1.7
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = out_dir / f"{stem}_ease_focus_3_zones.csv"
-    md_path = out_dir / f"{stem}_ease_focus_3_zones.md"
-    png_path = out_dir / f"{stem}_ease_focus_3_plan.png"
+    csv_path = out_dir / f"{stem}_{prefix}_zones.csv"
+    md_path = out_dir / f"{stem}_{prefix}_zones.md"
+    png_path = out_dir / f"{stem}_{prefix}_plan.png"
 
     audience_faces = [f for f in faces if f.is_audience]
     structural_faces = [f for f in faces if not f.is_audience]
 
-    # Sort audience faces deterministically by layer then average Z elevation
     audience_faces.sort(
         key=lambda f: (f.layer, round(float(np.mean([v[2] for v in f.vertices])), 2), f.face_index)
     )
@@ -722,7 +1196,6 @@ def _export_focus3(
         cy_plot = float(cls["front_center_y"] - cls["facing_vec"][1] * cls["plan_depth"] * 0.5)
         classified_items.append((f, {**cls, "label_xy": (cx_plot, cy_plot)}))
 
-    # Optionally group stepped faces sharing the same layer and facing direction
     def _emit_classified_row(zone_id: str, area_id: str, layer: str, c: Dict[str, Any], max_err: str = "") -> Dict[str, Any]:
         return {
             "Zone ID": zone_id,
@@ -762,19 +1235,18 @@ def _export_focus3(
                 _, c = members[0]
                 zid = f"Z{z_num:02d}"
                 rows.append(_emit_classified_row(zid, "A01", layer, c, max_err="0.00"))
-                zone_labels_for_plot.append((zid, c["front_center_x"], c["front_center_y"]))
+                lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
+                zone_labels_for_plot.append((zid, lx, ly))
                 z_num += 1
                 continue
 
-            # Order from front (closest to origin) to back along shared facing axis
             fx, fy = members[0][1]["facing_vec"]
-            depth_dir = (-fx, -fy)  # front -> back
+            depth_dir = (-fx, -fy)
             members.sort(
                 key=lambda item: item[1]["front_center_x"] * depth_dir[0] + item[1]["front_center_y"] * depth_dir[1]
             )
             origin_front = (members[0][1]["front_center_x"], members[0][1]["front_center_y"])
 
-            # Check monotonic depth progression & widths
             d_samples: List[Tuple[float, float]] = []
             max_w_diff = 0.0
             for _, c in members:
@@ -786,11 +1258,11 @@ def _export_focus3(
 
             total_d = max(d for d, _ in d_samples)
             if total_d <= 1e-6 or max_w_diff > max(tol_len * 4, 0.2):
-                # Cannot merge cleanly -> keep individual zones
                 for a_i, (_, c) in enumerate(members, 1):
                     zid = f"Z{z_num:02d}"
                     rows.append(_emit_classified_row(zid, f"A{a_i:02d}", layer, c, max_err="0.00"))
-                    zone_labels_for_plot.append((zid, c["front_center_x"], c["front_center_y"]))
+                    lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
+                    zone_labels_for_plot.append((zid, lx, ly))
                     z_num += 1
                 continue
 
@@ -826,7 +1298,7 @@ def _export_focus3(
             zone_labels_for_plot.append((zid, mx_plot, my_plot))
             z_num += 1
     else:
-        for i, (f, c) in enumerate(classified_items, 1):
+        for _, (f, c) in enumerate(classified_items, 1):
             zid = f"Z{len(rows) + 1:02d}"
             rows.append(_emit_classified_row(zid, "A01", f.layer, c, max_err="0.00"))
             lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
@@ -861,7 +1333,6 @@ def _export_focus3(
         writer.writeheader()
         writer.writerows(rows)
 
-    # Render calibrated zero-margin Top View PNG underlay
     all_pts = [np.asarray(f.vertices, dtype=float) * scale for f in faces if f.vertices]
     if all_pts:
         stacked = np.vstack(all_pts)
@@ -891,7 +1362,6 @@ def _export_focus3(
     ax.set_axis_off()
     ax.set_facecolor("#FFFFFF")
 
-    # Subtle reference grid
     grid_step = 10.0 if units == "ft" else 5.0
     gx = math.ceil(x0 / grid_step) * grid_step
     while gx <= x1:
@@ -902,7 +1372,6 @@ def _export_focus3(
         ax.plot([x0, x1], [gy, gy], color="#E5E7EB", linewidth=0.6, zorder=0)
         gy += grid_step
 
-    # Draw structural faces (floor/stage faint fill + wall edges)
     for f in structural_faces:
         pts_s = np.asarray(f.vertices, dtype=float) * scale
         col = layer_color(f.layer)
@@ -925,7 +1394,6 @@ def _export_focus3(
                 zorder=2,
             )
 
-    # Audience zones highlighted
     for f in audience_faces:
         pts_s = np.asarray(f.vertices, dtype=float) * scale
         for i0, i1, i2 in f.triangles:
@@ -946,7 +1414,6 @@ def _export_focus3(
                 zorder=4,
             )
 
-    # Origin crosshair (0, 0)
     cross_r = min(world_w, world_h) * 0.03
     ax.plot([-cross_r, cross_r], [0, 0], color="#0284C7", linewidth=1.8, zorder=5)
     ax.plot([0, 0], [-cross_r, cross_r], color="#0284C7", linewidth=1.8, zorder=5)
@@ -958,12 +1425,11 @@ def _export_focus3(
     fig.savefig(str(png_path), dpi=100, facecolor="#FFFFFF")
     plt.close(fig)
 
-    # Markdown manual-entry worksheet
     md_lines = [
-        f"# EASE Focus 3 Manual-Entry Worksheet — {stem}",
+        f"# EASE Focus 3 / 2D Basemap Worksheet — {stem}",
         "",
-        "> **EASE Focus 3 vs. EASE 5:** EASE Focus 3 does **not** import 3D DXF/DWG room models.",
-        "> Use this worksheet plus the calibrated top-view underlay to recreate Audience Zones/Areas cleanly.",
+        "> **Manual-entry worksheet:** EASE Focus 3 has no 3D DXF import, and RCF RDShape currently",
+        "> accepts 2D basemaps only. Use the calibrated PNG below plus this table to rebuild zones cleanly.",
         "",
         "## 1. Background Picture Calibration (Exact Image Extents)",
         "",
@@ -998,14 +1464,14 @@ def _export_focus3(
     else:
         md_lines.append("*No `AUDIENCE*` faces found in the source model.*")
 
-    md_lines.extend([
-        "",
-        f"CSV companion: `{csv_path.name}`",
-        "",
-    ])
+    md_lines.extend(["", f"CSV companion: `{csv_path.name}`", ""])
     md_path.write_text("\n".join(md_lines), encoding="utf-8")
     return [csv_path, md_path, png_path]
 
+
+# ---------------------------------------------------------------------------
+# Public API & CLI
+# ---------------------------------------------------------------------------
 
 def export_for_target(
     src_path: Union[str, Path],
@@ -1015,13 +1481,15 @@ def export_for_target(
     units: Optional[str] = None,
     rotate_z_deg: Optional[float] = None,
     polyface: bool = False,
+    force_3dface: bool = False,
     exclude_audience: bool = False,
     audience_offset_ft: float = 0.0,
     group_tiers: bool = False,
     try_dwg: bool = False,
 ) -> Tuple[List[Path], TargetSpec]:
-    """Export a canonical EASE 5 DXF/DWG model to a named target platform."""
+    """Export a canonical EASE 5 DXF/DWG model to a format target or platform preset."""
     src = Path(src_path)
+    raw_key = target.strip().lower()
     spec = resolve_target(target)
 
     faces, insunits, _ = extract_model_faces(src, strict=True)
@@ -1030,7 +1498,15 @@ def export_for_target(
             f"Expected canonical EASE 5 input in inches ($INSUNITS=1), got $INSUNITS={insunits}."
         )
 
-    eff_units = (units or spec.default_units).lower()
+    cfg = load_config(start_dir=src.parent)
+    if units is not None:
+        eff_units = units.lower()
+    elif spec.canonical == "ease5":
+        eff_units = "in"
+    elif cfg["configured"]:
+        eff_units = cfg["units"]
+    else:
+        eff_units = spec.default_units
     if eff_units not in UNIT_SCALE_FROM_IN:
         raise ValueError(f"Unsupported units '{eff_units}'. Use ft, m, or in.")
     eff_rot = spec.default_rotate_z_deg if rotate_z_deg is None else float(rotate_z_deg)
@@ -1041,7 +1517,8 @@ def export_for_target(
     stem = src.stem
 
     written: List[Path] = []
-    if spec.canonical == "ease-focus-3":
+    if "underlay" in spec.formats:
+        prefix = "ease_focus_3" if raw_key in ("ease-focus-3", "focus3") else "underlay"
         written.extend(
             _export_focus3(
                 faces,
@@ -1049,59 +1526,57 @@ def export_for_target(
                 stem,
                 units=eff_units,
                 group_tiers=group_tiers,
+                prefix=prefix,
             )
         )
         return written, spec
 
-    dxf_out = dest_dir / f"{stem}_{spec.canonical}.dxf"
-    _guard_not_source(dxf_out, src)
+    file_stem = f"{stem}_{spec.canonical}"
 
-    if spec.canonical == "ease5":
-        _write_dxf_polyface(
-            faces,
-            dxf_out,
-            dxf_version=spec.dxf_version,
-            units=eff_units,
-            rotate_z_deg=eff_rot,
-            exclude_audience=exclude_audience,
-            audience_offset_in=aud_off_in,
-        )
+    if "dxf" in spec.formats:
+        dxf_out = dest_dir / f"{file_stem}.dxf"
+        _guard_not_source(dxf_out, src)
+        use_polyface = spec.dxf_entity == "polyface"
+        if polyface:
+            use_polyface = True
+        if force_3dface:
+            use_polyface = False
+
+        if use_polyface:
+            _write_dxf_polyface(
+                faces,
+                dxf_out,
+                dxf_version="R2018" if spec.dxf_version == "" else spec.dxf_version,
+                units=eff_units,
+                rotate_z_deg=eff_rot,
+                exclude_audience=exclude_audience,
+                audience_offset_in=aud_off_in,
+                simplify_quads=False,
+            )
+        else:
+            _write_dxf_3dface(
+                faces,
+                dxf_out,
+                dxf_version="R2013" if spec.dxf_version == "" else spec.dxf_version,
+                units=eff_units,
+                rotate_z_deg=eff_rot,
+                exclude_audience=exclude_audience,
+                audience_offset_in=aud_off_in,
+                simplify_quads=True,
+            )
         written.append(dxf_out)
-        if try_dwg:
-            dwg_out = dest_dir / f"{stem}_{spec.canonical}.dwg"
+
+        if spec.canonical == "ease5" and try_dwg:
+            dwg_out = dest_dir / f"{file_stem}.dwg"
             _guard_not_source(dwg_out, src)
             try:
                 convert_dxf_to_dwg(dxf_out, dwg_out)
                 written.append(dwg_out)
             except ODANotFoundError as exc:
                 print(f"[export_model] WARNING: {exc}", file=sys.stderr)
-        return written, spec
-
-    if "dxf" in spec.formats:
-        if polyface and spec.canonical == "fulcrum":
-            _write_dxf_polyface(
-                faces,
-                dxf_out,
-                dxf_version=spec.dxf_version,
-                units=eff_units,
-                rotate_z_deg=eff_rot,
-                exclude_audience=exclude_audience,
-                audience_offset_in=aud_off_in,
-            )
-        else:
-            _write_dxf_3dface(
-                faces,
-                dxf_out,
-                dxf_version=spec.dxf_version,
-                units=eff_units,
-                rotate_z_deg=eff_rot,
-                exclude_audience=exclude_audience,
-                audience_offset_in=aud_off_in,
-            )
-        written.append(dxf_out)
 
     if "obj" in spec.formats:
-        obj_out = dest_dir / f"{stem}_{spec.canonical}.obj"
+        obj_out = dest_dir / f"{file_stem}.obj"
         _guard_not_source(obj_out, src)
         obj_p, mtl_p = _write_obj_mtl(
             faces,
@@ -1113,26 +1588,44 @@ def export_for_target(
         )
         written.extend([obj_p, mtl_p])
 
+    if "dae" in spec.formats:
+        dae_out = dest_dir / f"{file_stem}.dae"
+        _guard_not_source(dae_out, src)
+        _write_collada_dae(
+            faces,
+            dae_out,
+            units=eff_units,
+            rotate_z_deg=eff_rot,
+            exclude_audience=exclude_audience,
+            audience_offset_in=aud_off_in,
+        )
+        written.append(dae_out)
+
     return written, spec
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Export a canonical EASE 5 room model (.dxf/.dwg) to multiple acoustic platforms."
+        description="Export a canonical EASE 5 room model (.dxf/.dwg) by file format or platform preset."
     )
     parser.add_argument("model", help="Path to canonical EASE 5 .dxf or .dwg room model")
     parser.add_argument(
         "--targets",
-        default="universal",
-        help="Comma-separated targets: ease5, fulcrum, mapp3d, jbl, coda, universal (sketchup), ease-focus-3 (focus3)",
+        default=None,
+        help=(
+            "Comma-separated formats (ease5, dxf-polyface, dxf-3dface, obj, dae, universal, underlay) "
+            "or presets (fulcrum, jbl, mapp3d, coda, sketchup, ease-focus-3). "
+            "Defaults to user config default_targets or 'universal'."
+        ),
     )
     parser.add_argument("--out-dir", help="Output directory (default: <model_dir>/exports)")
-    parser.add_argument("--units", choices=["in", "ft", "m"], help="Override output units for all requested targets")
+    parser.add_argument("--units", choices=["in", "ft", "m"], help="Override output units")
     parser.add_argument("--rotate-z", type=float, help="Absolute Z-axis rotation override in degrees (CCW)")
-    parser.add_argument("--polyface", action="store_true", help="For fulcrum target, emit POLYLINE polyfaces instead of 3DFACE")
-    parser.add_argument("--exclude-audience", action="store_true", help="Omit AUDIENCE* faces from CAD/OBJ exports")
+    parser.add_argument("--polyface", action="store_true", help="Force POLYLINE polyface entities on DXF export")
+    parser.add_argument("--3dface", dest="force_3dface", action="store_true", help="Force 3DFACE entities on DXF export")
+    parser.add_argument("--exclude-audience", action="store_true", help="Omit AUDIENCE* faces from CAD/OBJ/DAE exports")
     parser.add_argument("--audience-offset-ft", type=float, default=0.0, help="Raise AUDIENCE* faces by this offset in feet before export")
-    parser.add_argument("--group-tiers", action="store_true", help="For ease-focus-3, simplify consecutive stepped audience faces into one linear slope")
+    parser.add_argument("--group-tiers", action="store_true", help="For underlay/ease-focus-3, simplify consecutive stepped audience faces into one linear slope")
     parser.add_argument("--dwg", action="store_true", help="For ease5 target, also emit .dwg via ODA if available")
     args = parser.parse_args(argv)
 
@@ -1140,7 +1633,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not src.is_file():
         parser.error(f"Input model not found: {src}")
 
-    raw_targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    if args.targets is None:
+        cfg = load_config(start_dir=src.parent)
+        raw_targets = list(cfg["default_targets"]) if cfg["configured"] else ["universal"]
+    else:
+        raw_targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     if not raw_targets:
         parser.error("No export targets specified.")
 
@@ -1153,6 +1650,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 units=args.units,
                 rotate_z_deg=args.rotate_z,
                 polyface=args.polyface,
+                force_3dface=args.force_3dface,
                 exclude_audience=args.exclude_audience,
                 audience_offset_ft=args.audience_offset_ft,
                 group_tiers=args.group_tiers,

@@ -25,7 +25,7 @@ Raw CAD and SketchUp exports import into EASE 5 as hundreds or thousands of `3DF
 - **Inward-pointing normals** and **automatic T-junction welding** (concave/L-shaped room safe via `walls_around()`).
 - **Surface-role layers** (`FLOOR`, `WALLS`, `CEILING`, `STAGE`, `BALCONY`, `GLASS`, `ACOUSTIC PANEL`, `AUDIENCE …`) for one-click material assignment in EASE 5.
 - **Built-in QA + 4-view PNG + offline interactive 3D HTML viewer** (`check_model.py` + `viewer_html.py`) with `--expect` dimension verification, Sanity Receipt, layer toggles, X-ray opacity, normal arrows, and a click-to-measure tape tool.
-- **Multi-target export** (`export_model.py`) to **EASE 5**, **Fulcrum One**, **MAPP 3D**, **JBL Venue Synthesis**, **CODA Audio**, **Universal / SketchUp** (plugin bridge to d&b ArrayCalc Exchange `.dbacv`, Danley Direct, Soundvision SU4SV, Adamson Blueprint AV), and **EASE Focus 3** (simplified manual-entry CSV/MD worksheet + calibrated top-view PNG underlay). *RCF RDShape is on the roadmap once RCF ships native 3D venue import.*
+- **Format-first quad-preserving export** (`export_model.py`) — `ease5` (R2018 polyface, inches), `dxf-3dface` (live-verified in Fulcrum One, JBL Venue Synthesis, and Meyer Sound MAPP 3D; also SketchUp Pro, Soundvision DXF, Adamson Blueprint AV), `obj` + `.mtl` (SketchUp Pro plugin bridge to d&b ArrayCalc `.dbacv` / Danley Direct / SU4SV), `dae` (COLLADA for SketchUp Free/Pro, EV Preview, Fohhn, CODA), `universal` bundle, and `underlay` (EASE Focus 3 manual-entry worksheet + calibrated zero-margin PNG plan, also usable as a scaled **RCF RDShape** 2D basemap). Optional triangulated `dxf-polyface` is also supported. Convenience presets: `fulcrum`, `jbl`, `mapp3d`, `coda`, `sketchup`, `ease-focus-3`.
 - **Bidirectional `.xld` loudspeaker tooling** (`xld.py`) so speaker positions, aiming, and audience-hit checks stay synced with the room model.
 
 ---
@@ -67,6 +67,20 @@ python examples/build_example_room.py
 python scripts/check_model.py examples/output/example_gabled_room.dxf
 ```
 
+### First-Run Setup (Default Units & Targets)
+
+Set your preferred working/display/export units (`ft` or `m`) and default export targets once:
+
+```bash
+python scripts/setup_config.py --units ft --targets ease5,fulcrum,jbl
+# Metric example:
+python scripts/setup_config.py --units m --targets ease5,universal
+# Optional per-project override (.acoustic-venue-model.json):
+python scripts/setup_config.py --project --units m
+```
+
+Explicit `--units` / `--targets` flags always override saved defaults, and canonical **EASE 5** models always stay in **inches** (`$INSUNITS = 1`).
+
 ---
 
 ## Toolkit Overview
@@ -76,7 +90,8 @@ python scripts/check_model.py examples/output/example_gabled_room.dxf
 | [`scripts/ease_cad.py`](scripts/ease_cad.py) | Model builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), T-junction welding, DXF + local or self-hosted headless ODA DWG export. |
 | [`scripts/check_model.py`](scripts/check_model.py) | QA validator (units, origin, face counts, `3DFACE`s, planarity, overlaps, open edges, flipped faces, enclosed volume, `--expect` dimension checks, architectural sanity warnings, Sanity Receipt) with `--diff`, 4-view PNG, and interactive HTML viewer. Exits non-zero on errors. |
 | [`scripts/viewer_html.py`](scripts/viewer_html.py) | Self-contained zero-CDN offline WebGL 3D HTML viewer (orbit, camera presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, QA/defect HUD). |
-| [`scripts/export_model.py`](scripts/export_model.py) | Multi-target exporter (`ease5`, `fulcrum`, `mapp3d`, `jbl`, `coda`, `universal`/`sketchup`, `ease-focus-3`). |
+| [`scripts/export_model.py`](scripts/export_model.py) | Format-first quad-preserving exporter (`ease5`, `dxf-3dface`, `obj`, `dae`, `universal`, `underlay`; optional triangulated `dxf-polyface`) plus platform presets (`fulcrum`, `jbl`, `mapp3d`, `coda`, `ease-focus-3`). |
+| [`scripts/setup_config.py`](scripts/setup_config.py) | First-run user preferences (`ft`/`m` units and default export targets) stored in `~/.config/acoustic-venue-model/config.json` with optional `.acoustic-venue-model.json` override. |
 | [`scripts/merge_coplanar.py`](scripts/merge_coplanar.py) | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | [`scripts/inspect_cad.py`](scripts/inspect_cad.py) | Surveys client DWGs/DXFs, plots 2D coordinate grids in feet, dumps wall coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
 | [`scripts/pdf_tools.py`](scripts/pdf_tools.py) | Indexes PDF sets with thumbnails, renders full sheets or high-DPI `--crop` windows (capped at 6000 px on the long edge) with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |

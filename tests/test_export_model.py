@@ -1,10 +1,11 @@
-"""Tests for export_model.py multi-target exports and EASE Focus 3 worksheets."""
+"""Tests for export_model.py format-first quad-preserving exports, DAE, and Focus 3 worksheets."""
 
 import csv
 import math
 from pathlib import Path
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 import ezdxf
 import numpy as np
@@ -15,7 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "examples"))
 
 from build_example_room import build_example
-from check_model import check_model, extract_model_faces
+from check_model import _extract_polyface, check_model, extract_model_faces
 from ease_cad import RoomModel
 from export_model import export_for_target, main as export_main
 
@@ -30,8 +31,28 @@ def _dxf_3dface_area_by_layer(path: Path) -> dict:
         p1 = np.array([ent.dxf.vtx1.x, ent.dxf.vtx1.y, ent.dxf.vtx1.z], dtype=float)
         p2 = np.array([ent.dxf.vtx2.x, ent.dxf.vtx2.y, ent.dxf.vtx2.z], dtype=float)
         a = 0.5 * float(np.linalg.norm(np.cross(p1 - p0, p2 - p0)))
+        if not ent.dxf.vtx2.isclose(ent.dxf.vtx3, abs_tol=1e-6):
+            p3 = np.array([ent.dxf.vtx3.x, ent.dxf.vtx3.y, ent.dxf.vtx3.z], dtype=float)
+            a += 0.5 * float(np.linalg.norm(np.cross(p2 - p0, p3 - p0)))
         lyr = ent.dxf.layer.upper()
         areas[lyr] = areas.get(lyr, 0.0) + a
+    return areas
+
+
+def _dxf_polyface_area_by_layer(path: Path) -> dict:
+    doc = ezdxf.readfile(str(path))
+    areas = {}
+    for ent in doc.modelspace():
+        if ent.dxftype() != "POLYLINE" or not ent.is_poly_face_mesh:
+            continue
+        ef = _extract_polyface(ent)
+        assert ef is not None
+        arr = np.asarray(ef.vertices, dtype=float)
+        a = sum(
+            0.5 * float(np.linalg.norm(np.cross(arr[i1] - arr[i0], arr[i2] - arr[i0])))
+            for i0, i1, i2 in ef.triangles
+        )
+        areas[ef.layer] = areas.get(ef.layer, 0.0) + a
     return areas
 
 
@@ -67,8 +88,11 @@ def _obj_area_by_group(obj_path: Path) -> dict:
             cur_group = line[2:].strip()
         elif line.startswith("f "):
             idxs = [int(tok.split("/")[0]) - 1 for tok in line.split()[1:]]
-            p0, p1, p2 = verts[idxs[0]], verts[idxs[1]], verts[idxs[2]]
-            a = 0.5 * float(np.linalg.norm(np.cross(p1 - p0, p2 - p0)))
+            # Fan inside strictly convex triangle or quad
+            a = 0.0
+            for k in range(1, len(idxs) - 1):
+                p0, p1, p2 = verts[idxs[0]], verts[idxs[k]], verts[idxs[k + 1]]
+                a += 0.5 * float(np.linalg.norm(np.cross(p1 - p0, p2 - p0)))
             areas[cur_group] = areas.get(cur_group, 0.0) + a
     return areas
 
@@ -83,52 +107,63 @@ def _build_two_hole_wall_dxf(path: Path) -> Path:
     return path
 
 
-def test_all_cad_targets_preserve_two_hole_wall_area_and_units(tmp_path: Path):
+def test_all_format_targets_and_presets_preserve_two_hole_wall_area_and_units(tmp_path: Path):
     src = _build_two_hole_wall_dxf(tmp_path / "two_holes.dxf")
     out_dir = tmp_path / "exports"
 
-    # ease5 keeps polyfaces in inches and passes
+    # ease5 keeps canonical R2018 polyfaces in inches
     files, spec = export_for_target(src, "ease5", out_dir=out_dir)
     assert spec.canonical == "ease5"
     doc = ezdxf.readfile(str(files[0]))
-    assert doc.dxfversion == "AC1032"  # R2018
+    assert doc.dxfversion == "AC1032"
     assert doc.header["$INSUNITS"] == 1
 
-    # fulcrum: R2013 3DFACE in feet, +90 deg Z rotation
+    # fulcrum preset -> dxf-3dface (R2013, ft, +90 deg Z, clean 4-vertex quads)
     files, spec = export_for_target(src, "fulcrum-one", out_dir=out_dir)
     assert spec.canonical == "fulcrum"
+    assert spec.status == "verified"
     doc = ezdxf.readfile(str(files[0]))
-    assert doc.dxfversion == "AC1027"  # R2013
-    assert doc.header["$INSUNITS"] == 2  # feet
+    assert doc.dxfversion == "AC1027"
+    assert doc.header["$INSUNITS"] == 2
     assert doc.header["$MEASUREMENT"] == 0
+    assert {e.dxftype() for e in doc.modelspace()} == {"3DFACE"}
     areas = _dxf_3dface_area_by_layer(files[0])
     assert abs(areas["WALLS"] - 92.0) < 0.05
     assert abs(areas["GLASS"] - 8.0) < 0.05
     mn, mx = _dxf_bounds(files[0])
-    # (0..10, 0, 0..10) rotated +90 deg CCW -> (0, 0..10, 0..10)
     assert abs(mn[0]) < 1e-4 and abs(mx[0]) < 1e-4
     assert abs(mn[1]) < 1e-4 and abs(mx[1] - 10.0) < 1e-4
+    ful_glass = [e for e in doc.modelspace() if e.dxf.layer == "GLASS"]
+    assert len(ful_glass) == 2
+    for g in ful_glass:
+        assert not g.dxf.vtx2.isclose(g.dxf.vtx3, abs_tol=1e-6)
 
-    # mapp3d: R2013 3DFACE ONLY, vtx3 == vtx2 for triangles
-    files, _ = export_for_target(src, "mapp", out_dir=out_dir)
+    # mapp3d preset -> dxf-3dface (R2013 3DFACE only, quads preserved + invisible internal diagonals)
+    files, mapp_spec = export_for_target(src, "mapp", out_dir=out_dir)
+    assert mapp_spec.status == "verified"
     doc = ezdxf.readfile(str(files[0]))
     assert doc.dxfversion == "AC1027"
-    ent_types = {e.dxftype() for e in doc.modelspace()}
-    assert ent_types == {"3DFACE"}
-    for ent in doc.modelspace():
-        assert ent.dxf.vtx2.isclose(ent.dxf.vtx3, abs_tol=1e-6)
+    assert {e.dxftype() for e in doc.modelspace()} == {"3DFACE"}
     areas = _dxf_3dface_area_by_layer(files[0])
     assert abs(areas["WALLS"] - 92.0) < 0.05
     assert abs(areas["GLASS"] - 8.0) < 0.05
+    # Window panes should each be 1 single quad 3DFACE (vtx2 != vtx3)
+    glass_ents = [e for e in doc.modelspace() if e.dxf.layer == "GLASS"]
+    assert len(glass_ents) == 2
+    for g in glass_ents:
+        assert not g.dxf.vtx2.isclose(g.dxf.vtx3, abs_tol=1e-6)
+    # At least one internal wall edge should carry invisible bitmask > 0
+    wall_invis = [int(e.dxf.get("invisible", 0)) for e in doc.modelspace() if e.dxf.layer == "WALLS"]
+    assert any(flag > 0 for flag in wall_invis)
 
-    # jbl: 180 deg Z rotation -> X in [-10, 0]
+    # jbl preset -> dxf-3dface, 180 deg Z rotation -> X in [-10, 0]
     files, _ = export_for_target(src, "venue-synthesis", out_dir=out_dir)
     mn, mx = _dxf_bounds(files[0])
     assert abs(mn[0] + 10.0) < 1e-4 and abs(mx[0]) < 1e-4
 
-    # coda: meters default ($INSUNITS=6, $MEASUREMENT=1) + OBJ/MTL
+    # coda preset -> meters ($INSUNITS=6, $MEASUREMENT=1) + DXF + OBJ/MTL + DAE
     files, _ = export_for_target(src, "coda", out_dir=out_dir)
-    dxf_p, obj_p, mtl_p = files
+    dxf_p, obj_p, mtl_p, dae_p = files
     doc = ezdxf.readfile(str(dxf_p))
     assert doc.header["$INSUNITS"] == 6
     assert doc.header["$MEASUREMENT"] == 1
@@ -136,29 +171,80 @@ def test_all_cad_targets_preserve_two_hole_wall_area_and_units(tmp_path: Path):
     ft2_to_m2 = 0.3048 ** 2
     assert abs(m_areas["WALLS"] - 92.0 * ft2_to_m2) < 0.01
     assert abs(m_areas["GLASS"] - 8.0 * ft2_to_m2) < 0.01
-    assert obj_p.is_file() and mtl_p.is_file()
-    obj_text = obj_p.read_text(encoding="utf-8")
-    assert "Units: meters" in obj_text and "Z-up" in obj_text
+    assert obj_p.is_file() and mtl_p.is_file() and dae_p.is_file()
+    assert "Units: meters" in obj_p.read_text(encoding="utf-8")
 
-    # universal / sketchup: feet default DXF + OBJ/MTL
+    # Verify COLLADA DAE XML structure, unit factor, Z_UP, and quad vcount
+    tree = ET.parse(str(dae_p))
+    root = tree.getroot()
+    ns = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
+    unit_el = root.find("c:asset/c:unit", ns)
+    assert unit_el is not None and abs(float(unit_el.attrib["meter"]) - 1.0) < 1e-6
+    assert root.findtext("c:asset/c:up_axis", default="", namespaces=ns) == "Z_UP"
+    vcounts = [vc.text for vc in root.findall(".//c:polylist/c:vcount", ns) if vc.text]
+    assert any("4" in vc.split() for vc in vcounts)
+
+    # universal / sketchup bundle -> DXF + OBJ/MTL + DAE (feet -> meter=0.3048)
     files, spec = export_for_target(src, "sketchup", out_dir=out_dir)
     assert spec.canonical == "universal"
-    dxf_p, obj_p, mtl_p = files
+    dxf_p, obj_p, mtl_p, dae_p = files
     obj_areas = _obj_area_by_group(obj_p)
     assert abs(obj_areas["WALLS"] - 92.0) < 0.05
     assert abs(obj_areas["GLASS"] - 8.0) < 0.05
+    dae_root = ET.parse(str(dae_p)).getroot()
+    assert abs(float(dae_root.find("c:asset/c:unit", ns).attrib["meter"]) - 0.3048) < 1e-6
+
+    # Direct format targets: dxf-polyface (triangulated only, never 4-vertex face records),
+    # dxf-3dface, obj, dae
+    pf_files, pf_spec = export_for_target(src, "dxf-polyface", out_dir=out_dir)
+    assert pf_spec.canonical == "dxf-polyface"
+    pf_doc = ezdxf.readfile(str(pf_files[0]))
+    assert pf_doc.dxfversion == "AC1032"
+    assert {e.dxftype() for e in pf_doc.modelspace()} == {"POLYLINE"}
+    pf_areas = _dxf_polyface_area_by_layer(pf_files[0])
+    assert abs(pf_areas["WALLS"] - 92.0) < 0.05
+    assert abs(pf_areas["GLASS"] - 8.0) < 0.05
+    for ent in pf_doc.modelspace():
+        for v in ent.vertices:
+            if v.is_face_record:
+                assert v.dxf.get("vtx3") in (None, 0)
+    assert export_for_target(src, "dxf-3dface", out_dir=out_dir)[1].canonical == "dxf-3dface"
+    assert export_for_target(src, "obj", out_dir=out_dir)[1].canonical == "obj"
+    assert export_for_target(src, "collada", out_dir=out_dir)[1].canonical == "dae"
 
 
-def test_gabled_concave_pinch_outdoor_and_exclude_audience(tmp_path: Path):
-    # Gabled room (resting stage)
+def test_gabled_room_quad_simplification_dramatically_reduces_triangles(tmp_path: Path):
+    """Canonical gabled room collapses collinear T-junctions & emits clean quads."""
     gabled = build_example(tmp_path)
     out_dir = tmp_path / "exp_gabled"
-    files, _ = export_for_target(gabled, "universal", out_dir=out_dir, exclude_audience=True)
-    doc = ezdxf.readfile(str(files[0]))
-    layers = {e.dxf.layer.upper() for e in doc.modelspace()}
-    assert "AUDIENCE" not in layers
-    assert "WALLS" in layers and "STAGE" in layers
 
+    # JBL (dxf-3dface): FLOOR/CEILING/STAGE/GLASS/AUDIENCE each become 1 clean quad!
+    jbl_files, _ = export_for_target(gabled, "jbl", out_dir=out_dir)
+    doc = ezdxf.readfile(str(jbl_files[0]))
+    faces = list(doc.modelspace())
+    # 1 floor + 2 ceilings + 4 stage + 1 glass + 1 audience + 2*(2 gable) + ~4-6 wall-with-hole <= 20
+    assert len(faces) <= 20, f"Expected <= 20 3DFACE entities after quad merging, got {len(faces)}"
+    floor_faces = [e for e in faces if e.dxf.layer == "FLOOR"]
+    assert len(floor_faces) == 1
+    assert not floor_faces[0].dxf.vtx2.isclose(floor_faces[0].dxf.vtx3, abs_tol=1e-6)
+
+    # Fulcrum (dxf-3dface): FLOOR/CEILING/STAGE/GLASS/AUDIENCE each become 1 clean quad!
+    ful_files, _ = export_for_target(gabled, "fulcrum", out_dir=out_dir)
+    fdoc = ezdxf.readfile(str(ful_files[0]))
+    ffaces = list(fdoc.modelspace())
+    assert {e.dxftype() for e in ffaces} == {"3DFACE"}
+    assert len(ffaces) <= 20, f"Expected <= 20 3DFACE entities for Fulcrum, got {len(ffaces)}"
+    ful_floor = [e for e in ffaces if e.dxf.layer == "FLOOR"]
+    assert len(ful_floor) == 1
+    assert not ful_floor[0].dxf.vtx2.isclose(ful_floor[0].dxf.vtx3, abs_tol=1e-6)
+
+    # Verify --exclude-audience works on universal bundle
+    uni_files, _ = export_for_target(gabled, "universal", out_dir=out_dir, exclude_audience=True)
+    udoc = ezdxf.readfile(str(uni_files[0]))
+    assert "AUDIENCE" not in {e.dxf.layer.upper() for e in udoc.modelspace()}
+
+
+def test_concave_pinch_outdoor_and_overwrite_guard(tmp_path: Path):
     # Concave L-shaped room
     m_l = RoomModel(units="ft")
     l_outline = [(-30, -40), (30, -40), (30, -20), (0, -20), (0, 0), (-30, 0)]
@@ -178,10 +264,10 @@ def test_gabled_concave_pinch_outdoor_and_exclude_audience(tmp_path: Path):
     m_p.face_with_insets(outer, "WALLS", [(diamond, "ACOUSTIC PANEL")], normal=(0, -1, 0))
     p_pinch = tmp_path / "pinch.dxf"
     m_p.save_dxf(p_pinch)
-    files, _ = export_for_target(p_pinch, "fulcrum", out_dir=tmp_path / "exp_p", polyface=True)
-    rep_faces, ins, _ = extract_model_faces(files[0], strict=True)
-    assert ins == 2
-    assert len(rep_faces) >= 2
+    files, _ = export_for_target(p_pinch, "fulcrum", out_dir=tmp_path / "exp_p")
+    p_areas = _dxf_3dface_area_by_layer(files[0])
+    assert abs(p_areas["WALLS"] - 750.0) < 0.2
+    assert abs(p_areas["ACOUSTIC PANEL"] - 250.0) < 0.2
 
     # Outdoor open room
     m_out = RoomModel(units="ft")
@@ -194,16 +280,6 @@ def test_gabled_concave_pinch_outdoor_and_exclude_audience(tmp_path: Path):
     files, _ = export_for_target(p_out, "jbl", out_dir=tmp_path / "exp_out")
     assert files[0].is_file()
 
-
-def test_refuses_to_overwrite_source_and_strict_rejects_3dface(tmp_path: Path):
-    src = tmp_path / "venue_fulcrum.dxf"
-    m = RoomModel(units="ft")
-    o = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
-    m.floor(o, z=0.0)
-    m.ceiling(o, z=12.0)
-    m.walls_around(o, z_bottom=0.0, z_top=12.0)
-    m.save_dxf(src)
-
     # Strict rejects unmerged 3DFACE input
     bad = tmp_path / "soup.dxf"
     doc = ezdxf.new("R2018")
@@ -213,17 +289,9 @@ def test_refuses_to_overwrite_source_and_strict_rejects_3dface(tmp_path: Path):
     with pytest.raises(ValueError, match="3DFACE"):
         export_for_target(bad, "mapp3d", out_dir=tmp_path / "out")
 
-    # Source overwrite guard: write ease5 into same directory with matching stem_target
-    base = tmp_path / "room.dxf"
-    m.save_dxf(base)
-    # Create room_fulcrum.dxf as source with target stem check
-    same = tmp_path / "room_fulcrum.dxf"
-    m.save_dxf(same)
-    # Target output for same would be room_fulcrum_fulcrum.dxf (safe)
-    # Check direct guard helper
     from export_model import _guard_not_source
     with pytest.raises(ValueError, match="Refusing to overwrite"):
-        _guard_not_source(same, same)
+        _guard_not_source(p_out, p_out)
 
 
 def test_focus3_worksheet_shapes_rake_balcony_lshape_and_underlay(tmp_path: Path):
@@ -233,17 +301,14 @@ def test_focus3_worksheet_shapes_rake_balcony_lshape_and_underlay(tmp_path: Path
     m.ceiling(o, z=30.0)
     m.walls_around(o, z_bottom=0.0, z_top=30.0)
 
-    # 1. Raked rectangular audience: depth 40 ft (y: -4 -> -44), rise 4 ft (z: 0 -> 4)
     def rake(x, y):
         return (abs(y) - 4.0) * 0.1
     m.audience([(-20, -44), (20, -44), (20, -4), (-20, -4)], z=rake, layer="AUDIENCE MAIN")
 
-    # 2. Symmetric trapezoid balcony: front width 30 ft, back width 50 ft, depth 20 ft, z=12..16
     def balc_z(x, y):
         return 12.0 + ((-35.0 - y) / 20.0) * 4.0
     m.audience([(-25, -55), (25, -55), (15, -35), (-15, -35)], z=balc_z, layer="AUDIENCE BALCONY")
 
-    # 3. Non-rectangular L-shaped audience -> MUST be flagged Custom/Unsupported
     m.audience([(10, -30), (28, -30), (28, -20), (20, -20), (20, -10), (10, -10)], z=0.0, layer="AUDIENCE LSHAPE")
 
     src = tmp_path / "theater.dxf"
@@ -257,10 +322,14 @@ def test_focus3_worksheet_shapes_rake_balcony_lshape_and_underlay(tmp_path: Path
     png_p = tmp_path / "f3" / "theater_ease_focus_3_plan.png"
     assert csv_p.is_file() and md_p.is_file() and png_p.is_file()
 
+    # Also verify `underlay` target alias writes underlay-prefixed outputs
+    u_files, u_spec = export_for_target(src, "underlay", out_dir=tmp_path / "ul")
+    assert u_spec.canonical == "underlay"
+    assert any(p.name == "theater_underlay_plan.png" for p in u_files)
+
     rows = list(csv.DictReader(csv_p.open(encoding="utf-8")))
     by_layer = {r["Layer"]: r for r in rows}
 
-    # Main raked rectangle
     main_r = by_layer["AUDIENCE MAIN"]
     assert main_r["Shape"] == "Rectangle"
     assert main_r["Status"] == "ok"
@@ -270,9 +339,8 @@ def test_focus3_worksheet_shapes_rake_balcony_lshape_and_underlay(tmp_path: Path
     assert abs(float(main_r["End Z (Floor)"]) - 4.0) < 0.05
     assert abs(float(main_r["Slope Length"]) - math.hypot(40.0, 4.0)) < 0.05
     assert abs(float(main_r["Rake Angle (deg)"]) - math.degrees(math.atan2(4.0, 40.0))) < 0.05
-    assert abs(float(main_r["Orientation (deg)"]) - (-90.0)) < 0.5  # facing +Y toward stage
+    assert abs(float(main_r["Orientation (deg)"]) - (-90.0)) < 0.5
 
-    # Balcony trapezoid (separate from main floor!)
     balc_r = by_layer["AUDIENCE BALCONY"]
     assert balc_r["Shape"] == "Trapezoid"
     assert abs(float(balc_r["Front Width"]) - 30.0) < 0.05
@@ -280,12 +348,10 @@ def test_focus3_worksheet_shapes_rake_balcony_lshape_and_underlay(tmp_path: Path
     assert abs(float(balc_r["Start Z (Floor)"]) - 12.0) < 0.05
     assert abs(float(balc_r["End Z (Floor)"]) - 16.0) < 0.05
 
-    # L-shaped audience MUST NOT be silently boxed
     l_r = by_layer["AUDIENCE LSHAPE"]
     assert l_r["Shape"] == "Custom/Unsupported"
     assert l_r["Status"] == "manual_trace_required"
 
-    # Markdown underlay calibration matches actual PNG aspect ratio
     md_text = md_p.read_text(encoding="utf-8")
     wm = re.search(r"Image Width:\*\*\s*`([\d.]+)", md_text)
     hm = re.search(r"Image Height:\*\*\s*`([\d.]+)", md_text)

@@ -55,8 +55,23 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 ### 1. Check Existing Project & Minimal-Input Kickoff
 Look for any existing EASE model or CAD work in the project folder. If a designer has already edited a model, build on their file and **never overwrite it**.
 
+#### First-Run Setup (Default Units & Targets)
+Check whether the user has saved preferences:
+
+```bash
+python scripts/setup_config.py --show --json
+```
+
+If `"configured": false`, ask **once** for their **preferred units (`ft` or `m`)** and **default export targets** (e.g., `ease5`, `fulcrum`, `jbl`, `mapp3d`, `universal`, `underlay`), then persist them:
+
+```bash
+python scripts/setup_config.py --units <ft|m> --targets ease5,fulcrum,jbl
+```
+
+Preferences live at `~/.config/acoustic-venue-model/config.json` and can be updated anytime (or overridden per repo with `--project` → `.acoustic-venue-model.json`). Explicit `--units` / `--targets` flags always win, and canonical **EASE 5** DXF/DWG outputs always remain in **inches** (`$INSUNITS = 1`).
+
 Accept whatever source assets the user hands you (PDF set, DWG/DXF, SketchUp, site photos, laser notes, or venue address for aerial + lidar). Ask **one brief kickoff question** only for what isn't already stated:
-- **Export targets?** Default is **EASE 5** (`.dwg`/`.dxf`). Optional additional targets: **Fulcrum One**, **MAPP 3D**, **JBL Venue Synthesis**, **CODA Audio**, **Universal / SketchUp**, or **EASE Focus 3**.
+- **Export targets?** Default to the user's saved `default_targets` (or **EASE 5** `.dwg`/`.dxf`). Optional additional targets: **Fulcrum One**, **MAPP 3D**, **JBL Venue Synthesis**, **CODA Audio**, **Universal / SketchUp**, or **EASE Focus 3**.
 - **Room scope?** Only ask when a drawing set contains multiple rooms.
 - **Indoor closed shell vs. outdoor open?** Infer from the venue type; confirm only if ambiguous.
 
@@ -169,25 +184,37 @@ Place canonical EASE 5 deliverables in the project's EASE model folder:
 - `MODEL NOTES.txt` documenting: source files/sheets, scale references, coordinate origin, key dimensions & heights, suggested EASE acoustic materials per layer, explicit assumptions, and revision log.
 - Save subsequent revisions as `_R2`, `_R3`, … alongside previous versions without overwriting.
 
-If the user requested additional software targets, export from the validated canonical EASE 5 DXF/DWG with `scripts/export_model.py`:
+If the user requested additional formats or software targets, export from the validated canonical EASE 5 DXF/DWG with `scripts/export_model.py` (non-EASE exports collapse collinear T-junction vertices and emit clean **4-vertex quads** with hidden internal diagonals):
 
 ```bash
 python scripts/export_model.py "EASE_Model/Venue_R1.dxf" \
-  --targets fulcrum,mapp3d,jbl,coda,universal,ease-focus-3 \
+  --targets fulcrum,jbl,mapp3d,universal,dae,ease-focus-3 \
   --out-dir "EASE_Model/exports"
 ```
 
-| Target | Alias(es) | Output | Status / Notes |
-|---|---|---|---|
-| `ease5` | `ease` | R2018 `.dxf` (+ `.dwg` via ODA) | **Verified** canonical AFMG EASE 5 (and Danley in EASE 5). |
-| `fulcrum` | `fulcrum-one` | R2013 `.dxf` (`3DFACE`; `--polyface` optional), ft/m, `+90° Z` | **Provisional** — verify normals/units on import; enable Mapping on `AUDIENCE`. |
-| `mapp3d` | `mapp` | R2013 `.dxf` (`3DFACE` only), ft/m, `+90° Z` | **Provisional** — drawing reference only; add prediction planes/ear offset inside MAPP 3D. |
-| `jbl` | `venue-synthesis` | R2013 `.dxf` (`3DFACE`), ft/m, `180° Z` | **Provisional** — verify orientation on first Venue Synthesis import. |
-| `coda` | `coda-audio` | R2013 `.dxf` + `.obj`/`.mtl`, m/ft | **Provisional** — verify venue import support, units, and axes in System Optimiser. |
-| `universal` | `sketchup`, `universal-sketchup` | R2013 `.dxf` + Z-up `.obj`/`.mtl`, ft/m | Generic bridge to SketchUp plugins (**d&b ArrayCalc Exchange `.dbacv`**, **Danley Direct**, **L-Acoustics Soundvision SU4SV**, **Adamson Blueprint AV**). |
-| `ease-focus-3` | `focus3` | `.csv` + `.md` manual-entry worksheet + zero-margin `.png` underlay | **Distinct from EASE 5** (Focus 3 has no 3D DXF import). Use `--group-tiers` to simplify stepped audience sections. |
+#### Primary Format Targets
 
-*Roadmap:* **RCF RDShape** is not an automated export target yet (confirmed: RDShape currently accepts 2D basemaps only and documents STEP as export-only; the calibrated zero-margin PNG underlay from `--targets ease-focus-3` can double as a scaled RDShape basemap until RCF adds native 3D venue import).
+| Format Target | Output | Compatible Platforms |
+|---|---|---|
+| `ease5` (`ease`) | R2018 Polyface `.dxf` (+ `.dwg` via ODA), inches | **AFMG EASE 5** *(verified)*, **Danley** (in EASE 5) |
+| `dxf-3dface` (`3dface`) | R2013 quad-preserving `3DFACE` `.dxf` (hidden internal diagonals), ft/m | **Fulcrum One** *(verified — leave "Import polylines as faces" OFF)*, **JBL Venue Synthesis** *(verified)*, **Meyer Sound MAPP 3D** *(verified)*, **SketchUp Pro**, **CODA**, **Soundvision DXF**, **Adamson Blueprint AV** |
+| `obj` | Quad-preserving Z-up `.obj` + `.mtl`, ft/m | **SketchUp Pro** *(plugin bridge to d&b ArrayCalc `.dbacv`, Danley Direct, Soundvision SU4SV)*, **CODA**, general 3D CAD |
+| `dae` (`collada`) | Quad-preserving COLLADA 1.4.1 `.dae` (plain XML), ft/m | **SketchUp Free & Pro**, **CODA System Optimiser**, **EV Preview**, **Fohhn Designer** |
+| `universal` (`sketchup`) | Bundle: `dxf-3dface` + `.obj`/`.mtl` + `.dae`, ft/m | Universal 3D & SketchUp bridge |
+| `underlay` (`worksheet`, `ease-focus-3`, `focus3`) | Manual-entry `.csv` + `.md` + calibrated zero-margin `.png` | **AFMG EASE Focus 3** *(Zones/Areas — distinct from EASE 5)*, **RCF RDShape** *(scaled 2D basemap)* |
+
+*(Note: `dxf-polyface` remains available as an optional R2018 triangulated `POLYLINE` polyface export in ft/m, avoiding 4-vertex polyface records because Fulcrum One drops their 4th vertex.)*
+
+#### Convenience Platform Presets
+
+| Preset | Maps To | Defaults | Status |
+|---|---|---|---|
+| `fulcrum` (`fulcrum-one`) | `dxf-3dface` | ft, `+90° Z` | **Verified** in live Fulcrum One import |
+| `jbl` (`venue-synthesis`) | `dxf-3dface` | ft, `180° Z` | **Verified** in live Venue Synthesis import |
+| `mapp3d` (`mapp`) | `dxf-3dface` (drawing reference only) | ft, `+90° Z` | **Verified** in live MAPP 3D import |
+| `coda` (`coda-audio`) | `dxf-3dface` + `.obj`/`.mtl` + `.dae` | m, `0° Z` | **Provisional** (awaiting live CODA check) |
+
+*Roadmap:* **RCF RDShape** is not an automated 3D export target yet (confirmed: RDShape currently accepts 2D basemaps only and documents STEP as export-only; the calibrated zero-margin PNG underlay from `--targets underlay` / `ease-focus-3` doubles as a scaled RDShape basemap until RCF adds native 3D venue import).
 
 ### 8. Loudspeakers (`.xld`)
 Create or inspect AFMG `.xld` loudspeaker files in the exact same room coordinate frame (load in EASE 5 via **FILE > PROJECT > ADD**):
@@ -212,7 +239,8 @@ python scripts/xld.py calibrate cal.xld --speaker "<Exact GLL Display Name>"
 | `scripts/ease_cad.py` | Room builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), automatic T-junction welding, DXF R2018 + local or self-hosted headless ODA DWG export. |
 | `scripts/check_model.py` | QA validator with localized 3D defect coordinates, `--expect` dimension checks, architectural sanity warnings, Sanity Receipt, `--diff` revision comparison, 4-view preview PNG, and interactive HTML viewer hook. Exits non-zero on errors. |
 | `scripts/viewer_html.py` | Generates a self-contained zero-CDN offline WebGL 3D HTML viewer with orbit/presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, and QA/defect HUD. |
-| `scripts/export_model.py` | Multi-target exporter from canonical EASE 5 models to `ease5`, `fulcrum`, `mapp3d`, `jbl`, `coda`, `universal`/`sketchup` (DXF + OBJ/MTL), and `ease-focus-3` (worksheet CSV/MD + calibrated PNG underlay). |
+| `scripts/export_model.py` | Format-first quad-preserving exporter (`ease5`, `dxf-3dface`, `obj`, `dae`, `universal`, `underlay`; optional triangulated `dxf-polyface`) plus platform presets (`fulcrum`, `jbl`, `mapp3d`, `coda`, `ease-focus-3`). |
+| `scripts/setup_config.py` | Manages first-run default units (`ft`/`m`) and export targets (`~/.config/acoustic-venue-model/config.json` + optional `.acoustic-venue-model.json` override). |
 | `scripts/merge_coplanar.py` | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | `scripts/inspect_cad.py` | Surveys client DWGs/DXFs, renders coordinate-grid plots, dumps wall line coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
 | `scripts/pdf_tools.py` | Indexes PDF drawing sets with thumbnails, renders full sheets or full-DPI `--crop` regions with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |

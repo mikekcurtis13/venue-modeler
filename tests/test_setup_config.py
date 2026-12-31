@@ -1,0 +1,183 @@
+"""Tests for setup_config.py and config integration with export_model, check_model, viewer_html."""
+
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+import ezdxf
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "examples"))
+
+from build_example_room import build_example
+from check_model import check_model
+from export_model import main as export_main
+from setup_config import (
+    config_exists,
+    find_project_config_path,
+    load_config,
+    main as setup_main,
+    reset_config,
+    save_config,
+)
+
+
+def test_default_unconfigured_state(tmp_path: Path):
+    assert not config_exists(start_dir=tmp_path)
+    cfg = load_config(start_dir=tmp_path)
+    assert cfg["configured"] is False
+    assert cfg["units"] == "ft"
+    assert cfg["default_targets"] == ["ease5"]
+    assert cfg["sources"] == []
+    assert cfg["project_path"] is None
+
+
+def test_global_save_load_alias_normalization_and_partial_preserve(tmp_path: Path):
+    saved = save_config(units="m", default_targets="fulcrum-one,venue-synthesis,sketchup,fulcrum")
+    assert saved.is_file()
+    assert config_exists(start_dir=tmp_path)
+
+    cfg = load_config(start_dir=tmp_path)
+    assert cfg["configured"] is True
+    assert cfg["units"] == "m"
+    assert cfg["default_targets"] == ["fulcrum", "jbl", "universal"]
+
+    # Partial update preserves default_targets
+    save_config(units="ft")
+    cfg2 = load_config(start_dir=tmp_path)
+    assert cfg2["units"] == "ft"
+    assert cfg2["default_targets"] == ["fulcrum", "jbl", "universal"]
+
+    # Partial update preserves units
+    save_config(default_targets=["mapp", "focus3"])
+    cfg3 = load_config(start_dir=tmp_path)
+    assert cfg3["units"] == "ft"
+    assert cfg3["default_targets"] == ["mapp3d", "underlay"]
+
+
+def test_project_config_override_in_ancestor_directory(tmp_path: Path):
+    save_config(units="ft", default_targets=["ease5", "fulcrum"])
+
+    proj_root = tmp_path / "venue_project"
+    sub = proj_root / "Working" / "EASE Model"
+    sub.mkdir(parents=True)
+
+    proj_cfg = proj_root / ".acoustic-venue-model.json"
+    proj_cfg.write_text(json.dumps({"units": "m"}) + "\n", encoding="utf-8")
+
+    found = find_project_config_path(sub)
+    assert found == proj_cfg.resolve()
+
+    cfg = load_config(start_dir=sub)
+    assert cfg["configured"] is True
+    assert cfg["units"] == "m"  # overridden by project
+    assert cfg["default_targets"] == ["ease5", "fulcrum"]  # inherited from global
+    assert len(cfg["sources"]) == 2
+    assert cfg["project_path"] == str(proj_cfg.resolve())
+
+
+def test_validation_errors_on_invalid_units_targets_and_json(tmp_path: Path):
+    with pytest.raises(ValueError, match="Invalid units"):
+        save_config(units="yd")
+
+    with pytest.raises(ValueError, match="Unknown target"):
+        save_config(default_targets="ease5,not-a-target")
+
+    with pytest.raises(ValueError, match="At least one default target"):
+        save_config(default_targets=" , ")
+
+    bad = tmp_path / ".acoustic-venue-model.json"
+    bad.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed JSON"):
+        load_config(start_dir=tmp_path)
+
+
+def test_cli_set_show_project_and_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    assert setup_main(["--units", "m", "--targets", "ease5,jbl,sketchup", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["configured"] is True
+    assert out["units"] == "m"
+    assert out["default_targets"] == ["ease5", "jbl", "universal"]
+
+    assert setup_main(["--show", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["units"] == "m"
+
+    assert setup_main(["--project", "--units", "ft", "--json"]) == 0
+    proj_out = json.loads(capsys.readouterr().out)
+    assert proj_out["units"] == "ft"
+    assert proj_out["default_targets"] == ["ease5", "jbl", "universal"]
+    assert (tmp_path / ".acoustic-venue-model.json").is_file()
+
+    assert setup_main(["--project", "--reset", "--json"]) == 0
+    reset_proj = json.loads(capsys.readouterr().out)
+    assert reset_proj["reset"] is True
+    assert not (tmp_path / ".acoustic-venue-model.json").is_file()
+
+    assert reset_config() is not None
+    assert not config_exists(start_dir=tmp_path)
+
+
+def test_export_model_respects_config_and_cli_overrides(tmp_path: Path):
+    src = build_example(tmp_path)
+    save_config(units="m", default_targets=["fulcrum", "jbl"])
+
+    # Omitting --targets and --units uses config (m + fulcrum,jbl)
+    out_dir = tmp_path / "exp_cfg"
+    assert export_main([str(src), "--out-dir", str(out_dir)]) == 0
+    ful_p = out_dir / "example_gabled_room_fulcrum.dxf"
+    jbl_p = out_dir / "example_gabled_room_jbl.dxf"
+    assert ful_p.is_file() and jbl_p.is_file()
+    for p in (ful_p, jbl_p):
+        doc = ezdxf.readfile(str(p))
+        assert doc.header["$INSUNITS"] == 6  # meters
+        assert doc.header["$MEASUREMENT"] == 1
+
+    # ease5 canonical invariant ALWAYS stays inches even when config units == 'm'
+    out_ease = tmp_path / "exp_ease"
+    assert export_main([str(src), "--targets", "ease5", "--out-dir", str(out_ease)]) == 0
+    ease_doc = ezdxf.readfile(str(out_ease / "example_gabled_room_ease5.dxf"))
+    assert ease_doc.header["$INSUNITS"] == 1  # inches
+
+    # Explicit --units ft overrides config units == 'm'
+    out_ft = tmp_path / "exp_ft"
+    assert export_main([str(src), "--targets", "fulcrum", "--units", "ft", "--out-dir", str(out_ft)]) == 0
+    ft_doc = ezdxf.readfile(str(out_ft / "example_gabled_room_fulcrum.dxf"))
+    assert ft_doc.header["$INSUNITS"] == 2  # feet
+
+
+def test_check_model_and_viewer_html_use_configured_units(tmp_path: Path):
+    src = build_example(tmp_path)
+    save_config(units="m", default_targets=["ease5"])
+
+    html_out = tmp_path / "metric_viewer.html"
+    report = check_model(src, html_path=html_out)
+    assert report.passed
+    assert html_out.is_file()
+
+    text = html_out.read_text(encoding="utf-8")
+    assert '"units":"m"' in text
+    assert 'let unitMode = (DATA.units === "m") ? "m" : "ft";' in text
+    assert 'btnUnits.textContent = unitMode === "ft" ? "ft-in" : "m";' in text
+
+    # Validate inline script JS syntax if node is installed
+    node = shutil.which("node")
+    if node:
+        scripts = re.findall(r"<script(?![^>]*application/json)[^>]*>(.*?)</script>", text, re.DOTALL)
+        assert scripts
+        js_file = tmp_path / "viewer_check.js"
+        js_file.write_text(scripts[0], encoding="utf-8")
+        res = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"Viewer JS syntax error:\n{res.stderr}"
+
+    # Explicit display_units override beats config
+    html_ft = tmp_path / "imperial_viewer.html"
+    check_model(src, html_path=html_ft, display_units="ft")
+    assert '"units":"ft"' in html_ft.read_text(encoding="utf-8")
