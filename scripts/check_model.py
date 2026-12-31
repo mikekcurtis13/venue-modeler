@@ -776,6 +776,7 @@ def check_model(
     html_path: Optional[Union[str, Path]] = None,
     expected_dims: Optional[Dict[str, float]] = None,
     expect_tol_ft: float = 0.25,
+    display_units: Optional[str] = None,
 ) -> QAReport:
     """Run all QA checks on a DXF or DWG room model and optionally render PNG + HTML views."""
     src = Path(path)
@@ -1074,9 +1075,17 @@ def check_model(
 
         # Render HTML viewer AFTER final QAReport is built so badge & checks match
         if html_path is not None and faces:
+            from setup_config import load_config
             from viewer_html import render_html_viewer
 
-            render_html_viewer(faces, report, Path(html_path), title=src.name)
+            eff_viewer_units = display_units or load_config(start_dir=src.parent)["units"]
+            render_html_viewer(
+                faces,
+                report,
+                Path(html_path),
+                title=src.name,
+                default_units=eff_viewer_units,
+            )
 
         return report
     finally:
@@ -1536,6 +1545,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--expect", action="append", default=[], metavar="KEY=VAL[,...]", help="Expected control dimensions in feet (e.g. width=50,depth=78,stage_height=3)")
     parser.add_argument("--expect-file", metavar="JSON", help="Path to JSON file mapping expected dimension keys to values in feet")
     parser.add_argument("--expect-tol", type=float, default=0.25, metavar="FT", help="Tolerance in feet for --expect checks (default: 0.25)")
+    parser.add_argument("--units", choices=["ft", "m"], default=None, help="Override HTML viewer default display units (default: user config or ft)")
     parser.add_argument("--json", action="store_true", help="Print QA report as JSON")
     args = parser.parse_args(argv)
 
@@ -1599,6 +1609,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         html_path=html_out,
         expected_dims=expected_dims or None,
         expect_tol_ft=args.expect_tol,
+        display_units=args.units,
     )
     diff_result: Optional[Dict[str, Any]] = None
     if baseline_path is not None:

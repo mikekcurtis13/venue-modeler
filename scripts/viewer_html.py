@@ -78,8 +78,14 @@ def _layer_color_lookup(layer: str) -> str:
     return layer_color(layer)
 
 
-def _build_viewer_payload(faces: Sequence[Any], report: Any, title: str) -> Dict[str, Any]:
+def _build_viewer_payload(
+    faces: Sequence[Any],
+    report: Any,
+    title: str,
+    default_units: str = "ft",
+) -> Dict[str, Any]:
     """Normalize geometry (inches -> feet) and QA report into compact viewer JSON."""
+    unit_mode = "m" if str(default_units).strip().lower() == "m" else "ft"
     layer_faces: Dict[str, List[Any]] = {}
     for f in faces:
         layer_faces.setdefault(f.layer, []).append(f)
@@ -177,7 +183,7 @@ def _build_viewer_payload(faces: Sequence[Any], report: Any, title: str) -> Dict
 
     return {
         "title": str(title),
-        "units": "ft",
+        "units": unit_mode,
         "bbox": bbox,
         "layers": layers_payload,
         "defects": {
@@ -394,7 +400,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   const canvas = document.getElementById("gl-canvas");
   const snapDot = document.getElementById("snap-dot");
 
-  let unitMode = "ft"; // "ft" | "m"
+  let unitMode = (DATA.units === "m") ? "m" : "ft"; // "ft" | "m"
   let globalOpacity = 0.78;
   let showNormals = false;
   let measureMode = false;
@@ -1105,6 +1111,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     draw();
   });
   const btnUnits = document.getElementById("btn-units");
+  btnUnits.textContent = unitMode === "ft" ? "ft-in" : "m";
   btnUnits.addEventListener("click", () => {
     unitMode = unitMode === "ft" ? "m" : "ft";
     btnUnits.textContent = unitMode === "ft" ? "ft-in" : "m";
@@ -1161,12 +1168,22 @@ def render_html_viewer(
     report: Any,
     out_path: Union[str, Path],
     title: str = "",
+    default_units: Union[str, None] = None,
 ) -> Path:
     """Write a self-contained zero-CDN WebGL 3D HTML viewer for the room model."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if default_units is None:
+        try:
+            from setup_config import load_config
+
+            eff_units = load_config(start_dir=out.parent)["units"]
+        except Exception:
+            eff_units = "ft"
+    else:
+        eff_units = "m" if str(default_units).strip().lower() == "m" else "ft"
     display_title = title or Path(getattr(report, "path", "EASE Room Model")).name
-    payload = _build_viewer_payload(faces, report, display_title)
+    payload = _build_viewer_payload(faces, report, display_title, default_units=eff_units)
     safe_json = _safe_json_for_script(payload)
     safe_title = html.escape(display_title, quote=True)
     html_text = _HTML_TEMPLATE.replace("__TITLE__", safe_title).replace("__MODEL_JSON__", safe_json)

@@ -31,6 +31,7 @@ py-modules = [
     "check_model",
     "viewer_html",
     "export_model",
+    "setup_config",
     "merge_coplanar",
     "inspect_cad",
     "pdf_tools",
