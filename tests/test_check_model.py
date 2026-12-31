@@ -473,8 +473,10 @@ def test_cli_flag_precedence_and_html_viewer_safety(tmp_path: Path):
     m.floor(o, z=0.0)
     m.ceiling(o, z=12.0)
     m.walls_around(o, z_bottom=0.0, z_top=12.0)
-    # Filename with HTML injection attempt via CLI (valid POSIX filename)
-    evil_name = "room<img onerror=alert(1)>.dxf"
+    import os
+
+    # Filename with special/HTML characters via CLI (Windows forbids '<' and '>' in filenames)
+    evil_name = "room'&_alert(1).dxf" if os.name == "nt" else "room<img onerror=alert(1)>.dxf"
     p_evil = tmp_path / evil_name
     m.save_dxf(p_evil)
 
@@ -493,6 +495,7 @@ def test_cli_flag_precedence_and_html_viewer_safety(tmp_path: Path):
     assert payload["title"] == evil_name
     assert payload["qa"]["passed"] is False  # badge matches final --expect failure!
     assert "<img" not in jm.group(1).lower()
+    assert "&" not in jm.group(1)
 
     # Also test literal </script> breakout via render_html_viewer(title=...)
     from check_model import extract_model_faces

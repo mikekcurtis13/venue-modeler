@@ -230,14 +230,18 @@ def convert_skp_via_api(skp_path: Path, out_dxf: Path) -> int:
             "     to `skp_to_dxf.py` or pass the .dxf directly to `scripts/merge_coplanar.py`."
         )
 
+    dll_dir = None
     if platform.system() == "Windows" and hasattr(os, "add_dll_directory"):
-        os.add_dll_directory(str(api_path.parent))
+        dll_dir = os.add_dll_directory(str(api_path.parent))
 
-    lib = ctypes.CDLL(str(api_path))
-    _configure_su_prototypes(lib)
-    lib.SUInitialize()
+    lib = None
+    initialized = False
     model = ctypes.c_void_p()
     try:
+        lib = ctypes.CDLL(str(api_path))
+        _configure_su_prototypes(lib)
+        lib.SUInitialize()
+        initialized = True
         res = lib.SUModelCreateFromFile(ctypes.byref(model), str(skp_path).encode("utf-8"))
         if res != 0 or not model.value:
             raise RuntimeError(f"SketchUpAPI SUModelCreateFromFile failed with error code {res}.")
@@ -337,9 +341,12 @@ def convert_skp_via_api(skp_path: Path, out_dxf: Path) -> int:
         doc.saveas(str(out_dxf))
         return written
     finally:
-        if model.value:
+        if lib is not None and model.value:
             lib.SUModelRelease(ctypes.byref(model))
-        lib.SUTerminate()
+        if lib is not None and initialized:
+            lib.SUTerminate()
+        if dll_dir is not None:
+            dll_dir.close()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
