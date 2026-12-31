@@ -313,15 +313,14 @@ def test_merge_coplanar_cli_mesh_polyface_rotate_flip_and_hole(tmp_path: Path, c
     assert layers == {"FLOOR", "WALLS"}
     # After 90 deg CCW rotation, +X (10 ft = 120 in) maps to +Y (120 in), +Y (20 ft = 240 in) maps to -X (-240 in)
     floor_pf = next(e for e in out_doc.modelspace() if e.dxftype() == "POLYLINE" and e.dxf.layer == "FLOOR")
-    verts, tris = _extract_polyface(floor_pf)
-    xs = [v[0] for v in verts]
-    ys = [v[1] for v in verts]
+    ef = _extract_polyface(floor_pf)
+    assert ef is not None
+    xs = [v[0] for v in ef.vertices]
+    ys = [v[1] for v in ef.vertices]
     assert abs(min(xs) - (-240.0)) < 1e-3 and abs(max(xs) - 0.0) < 1e-3
     assert abs(min(ys) - 0.0) < 1e-3 and abs(max(ys) - 120.0) < 1e-3
     # --flip-normals flipped the +Z floor normal to -Z
-    v0, v1, v2 = [np.array(verts[i]) for i in tris[0]]
-    nz = np.cross(v1 - v0, v2 - v0)[2]
-    assert nz < 0.0
+    assert float(ef.normal[2]) < 0.0
 
     # 2. Wall with a square interior cutout (holed face) merges into a single polyface with exact net area
     hdoc = ezdxf.new("R2018")
@@ -345,7 +344,9 @@ def test_merge_coplanar_cli_mesh_polyface_rotate_flip_and_hole(tmp_path: Path, c
     holed_doc = ezdxf.readfile(str(hole_out))
     pfs = [e for e in holed_doc.modelspace() if e.dxftype() == "POLYLINE"]
     assert len(pfs) == 1
-    hv, htris = _extract_polyface(pfs[0])
+    hef = _extract_polyface(pfs[0])
+    assert hef is not None
+    hv, htris = hef.vertices, hef.triangles
     area_in2 = sum(
         0.5 * float(np.linalg.norm(np.cross(np.array(hv[b]) - np.array(hv[a]), np.array(hv[c]) - np.array(hv[a]))))
         for a, b, c in htris
