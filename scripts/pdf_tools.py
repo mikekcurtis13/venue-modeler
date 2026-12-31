@@ -3,15 +3,18 @@
 Requires PyMuPDF (`pip install pymupdf`).
 
 Subcommands:
-    index <set.pdf> [--thumbs out_dir]
-        List every sheet with page number, dimensions, and title-block text,
-        plus optional thumbnail PNGs for quick visual triage.
+    index <set.pdf> [--thumbs out_dir] [--pages 1-20,35]
+          [--contact-sheet out.png] [--title-block] [--cols 4]
+          [--max-per-sheet 20] [--tile-dpi 72]
+        List every sheet with page number, dimensions, raster/vector counts,
+        and title-block text, plus optional thumbnails or paginated contact
+        sheets for quick visual triage.
 
     render <set.pdf> <page> <out.png> [--scale-in-per-ft 0.125] [--dpi 200]
-           [--grid-ft 10] [--crop x0,y0,x1,y1]
-        Render a single sheet (or a high-DPI cropped region in sheet feet) with
-        a calibrated feet ruler grid aligned to the displayed sheet origin
-        (bottom-left = (0, 0) ft).
+           [--grid-ft 10] [--crop x0,y0,x1,y1] [--crop-norm u0,v0,u1,v1]
+        Render a single sheet (or a high-DPI cropped region in sheet feet or
+        normalized 0..1 coordinates) with a calibrated feet ruler grid aligned
+        to the displayed sheet origin (bottom-left = (0, 0) ft).
 
     vectors <set.pdf> <page> [--scale-in-per-ft 0.125] [--min-len-ft 2.0]
         Extract vector line, rectangle, and quad edges from a vector PDF in
@@ -21,9 +24,11 @@ Subcommands:
         Extract text callouts with bottom-left (x, y) coordinates in displayed
         sheet feet, optionally filtered by a case-insensitive regex.
 
-    calibrate --pdf-pts <pts> --known-ft <ft>
-        Compute the exact inches-per-foot scale and points-per-foot factor
-        from a measured PDF distance and a known architectural dimension.
+    calibrate [--pdf-pts <pts> --known-ft <ft>]
+              [--x-pts <pts> --x-ft <ft> --y-pts <pts> --y-ft <ft>]
+              [--nominal-in-per-ft 0.125] [--skew-deg 0] [--span-ft 100]
+        Compute exact inches-per-foot scale and points-per-foot factor from
+        single- or dual-axis dimensioned references, including skew/drift checks.
 """
 
 from __future__ import annotations

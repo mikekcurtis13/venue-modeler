@@ -17,7 +17,7 @@ description: >
 
 Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or triangle-soup CAD exports into a **clean canonical 3D room model (`.dwg` / `.dxf`)** for **AFMG EASE 5**, inspect it in a **self-contained interactive 3D HTML viewer**, verify real-world dimensions, export to other acoustic platforms (**Fulcrum One, MAPP 3D, JBL Venue Synthesis, CODA Audio, Universal / SketchUp, EASE Focus 3**), and exchange loudspeaker coordinates/aiming via **`.xld`**.
 
-"Clean" means acoustically relevant geometry only, with **one `POLYLINE` polyface entity per flat surface** in the canonical EASE 5 model (a small church is ~20 faces; a large event center ~150–300 faces) — never `3DFACE` triangle soup. *(Other targets such as MAPP 3D and Universal / SketchUp DXF intentionally export triangulated `3DFACE`s derived from that clean canonical model.)*
+"Clean" means acoustically relevant geometry only, with **one `POLYLINE` polyface entity per flat surface** in the canonical EASE 5 model (a small church is ~20 faces; a large event center ~150–300 faces) — never `3DFACE` triangle soup. *(Other targets such as MAPP 3D and Universal / SketchUp DXF intentionally export quad-preserving `3DFACE`s derived from that clean canonical model.)*
 
 ---
 
@@ -31,7 +31,7 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 - **Optional:**
   - `pymupdf` (`pip install pymupdf`) — required for `scripts/pdf_tools.py`
   - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with `ODA_FILE_CONVERTER`. To avoid desktop GUI popups on macOS, deploy [`deploy/oda-railway/`](deploy/oda-railway/) to your own private Railway/Docker instance and configure it via `python scripts/setup_config.py --oda-url <url> --oda-token <token>` (check with `--check-oda`). Set `ODA_MODE=remote|local|auto` to control backend selection, or `ODA_CONVERTER_URL=""` to explicitly disable remote ODA — see [`references/self-host-oda.md`](references/self-host-oda.md). Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
-- If the skill isn't in `~/.claude/skills`, set `EASE_SKILL_DIR` to its `scripts` folder.
+- If the skill isn't in `~/.claude/skills` or `~/.agents/skills` (or installed via `pip install -e .`), set `EASE_SKILL_DIR` to its `scripts` folder.
 
 ---
 
@@ -203,7 +203,7 @@ python scripts/export_model.py "EASE_Model/Venue_R1.dxf" \
 
 | Format Target | Output | Compatible Platforms |
 |---|---|---|
-| `ease5` (`ease`) | R2018 Polyface `.dxf` (+ `.dwg` via ODA), inches | **AFMG EASE 5** *(verified)*, **Danley** (in EASE 5) |
+| `ease5` (`ease`) | R2018 Polyface `.dxf` (+ `.dwg` via ODA with `--dwg`), inches | **AFMG EASE 5** *(verified)*, **Danley** (in EASE 5) |
 | `dxf-3dface` (`3dface`) | R2013 quad-preserving `3DFACE` `.dxf` (hidden internal diagonals), ft/m | **Fulcrum One** *(verified — leave "Import polylines as faces" OFF)*, **JBL Venue Synthesis** *(verified)*, **Meyer Sound MAPP 3D** *(verified)*, **SketchUp Pro**, **CODA**, **Soundvision DXF**, **Adamson Blueprint AV** |
 | `obj` | Quad-preserving Z-up `.obj` + `.mtl`, ft/m | **SketchUp Pro** *(plugin bridge to d&b ArrayCalc `.dbacv`, Danley Direct, Soundvision SU4SV)*, **CODA**, general 3D CAD |
 | `dae` (`collada`) | Quad-preserving COLLADA 1.4.1 `.dae` (plain XML), ft/m | **SketchUp Free & Pro**, **CODA System Optimiser**, **EV Preview**, **Fohhn Designer** |

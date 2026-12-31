@@ -35,7 +35,7 @@ Silent, private Linux HTTP service wrapping the official **ODA File Converter** 
      --oda-token "$TOKEN"
    ```
 
-For teams (for example, deploying a separate isolated instance inside **RCF System Design Tools**), repeat steps 1–5 in the team workspace with its own unique token and share the URL/token via your team password manager or env vars (`ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN`).
+For teams (for example, deploying a separate isolated instance inside a shared team workspace), repeat steps 1–5 in the team workspace with its own unique token and share the URL/token via your team password manager or env vars (`ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN`).
 
 ## Local Docker Alternative
 

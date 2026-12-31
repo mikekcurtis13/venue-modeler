@@ -87,7 +87,7 @@ Explicit `--units` / `--targets` flags always override saved defaults, and canon
 
 | Script | Purpose |
 |---|---|
-| [`scripts/ease_cad.py`](scripts/ease_cad.py) | Model builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), T-junction welding, DXF + local or self-hosted headless ODA DWG export. |
+| [`scripts/ease_cad.py`](scripts/ease_cad.py) | Model builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `wall_with_bands`, `walls_around`, `floor`, `ceiling`, `gable_ceiling`, `prism`, `audience`), T-junction welding, DXF + local or self-hosted headless ODA DWG export. |
 | [`scripts/check_model.py`](scripts/check_model.py) | QA validator (units, origin, face counts, `3DFACE`s, planarity, overlaps, open edges, flipped faces, enclosed volume, `--expect` dimension checks, architectural sanity warnings, Sanity Receipt) with `--diff`, 4-view PNG, and interactive HTML viewer. Exits non-zero on errors. |
 | [`scripts/viewer_html.py`](scripts/viewer_html.py) | Self-contained zero-CDN offline WebGL 3D HTML viewer (orbit, camera presets, layer toggles, X-ray opacity, normal arrows, click-to-measure tape tool, QA/defect HUD). |
 | [`scripts/export_model.py`](scripts/export_model.py) | Format-first quad-preserving exporter (`ease5`, `dxf-3dface`, `obj`, `dae`, `universal`, `underlay`; optional triangulated `dxf-polyface`) plus platform presets (`fulcrum`, `jbl`, `mapp3d`, `coda`, `ease-focus-3`). |
