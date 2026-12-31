@@ -1712,7 +1712,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expected_dims.update(_normalize_expected_dims(loaded))
         if args.expect:
             cli_dims = _normalize_expected_dims(_parse_expect_spec(args.expect))
-            expected_dims.update(cli_dims)
+            for k, v in cli_dims.items():
+                canon = _EXPECT_CANONICAL_KEYS[k]
+                for existing_k in list(expected_dims.keys()):
+                    existing_canon = _EXPECT_CANONICAL_KEYS[existing_k]
+                    if existing_canon == canon or {existing_k, k} == {"height", "ceiling_max"}:
+                        del expected_dims[existing_k]
+                expected_dims[k] = v
     except (ValueError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
 
