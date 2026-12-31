@@ -797,8 +797,24 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         raise
 
 
-def _read_oda_config_fallback() -> Tuple[str, str]:
-    """Read optional remote ODA URL/token from global config.json (standalone, stdlib-only)."""
+def _find_project_config_for_oda(start_dir: Optional[Path] = None) -> Optional[Path]:
+    """Walk upward from start_dir for the nearest `.venue-modeler.json`."""
+    base = start_dir if start_dir is not None else Path.cwd()
+    try:
+        resolved = base.resolve()
+    except OSError:
+        resolved = base
+    if resolved.is_file():
+        resolved = resolved.parent
+    for directory in (resolved, *resolved.parents):
+        candidate = directory / ".venue-modeler.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _read_oda_config_fallback(start_dir: Optional[Path] = None) -> Tuple[str, str]:
+    """Read optional remote ODA URL/token from global config.json + optional .venue-modeler.json (stdlib-only)."""
     explicit = (
         os.environ.get("VENUE_MODELER_CONFIG", "").strip()
         or os.environ.get("ACOUSTIC_VENUE_CONFIG", "").strip()
@@ -812,19 +828,45 @@ def _read_oda_config_fallback() -> Tuple[str, str]:
         else:
             cfg_path = Path.home() / ".config" / "venue-modeler" / "config.json"
 
-    if not cfg_path.is_file():
-        return ("", "")
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            print(f"[ease_cad] WARNING: config file {cfg_path} is not a JSON object; ignoring.", file=sys.stderr)
-            return ("", "")
-        url = str(data.get("oda_converter_url") or "").strip().rstrip("/")
-        tok = str(data.get("oda_converter_token") or "").strip()
-        return (url, tok)
-    except Exception as exc:
-        print(f"[ease_cad] WARNING: failed to parse config file {cfg_path}: {exc}", file=sys.stderr)
-        return ("", "")
+    global_url = ""
+    global_tok = ""
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                print(f"[ease_cad] WARNING: config file {cfg_path} is not a JSON object; ignoring.", file=sys.stderr)
+            else:
+                global_url = str(data.get("oda_converter_url") or "").strip().rstrip("/")
+                global_tok = str(data.get("oda_converter_token") or "").strip()
+        except Exception as exc:
+            print(f"[ease_cad] WARNING: failed to parse config file {cfg_path}: {exc}", file=sys.stderr)
+
+    proj_path = _find_project_config_for_oda(start_dir)
+    if proj_path is not None:
+        try:
+            pdata = json.loads(proj_path.read_text(encoding="utf-8"))
+            if isinstance(pdata, dict) and pdata.get("oda_converter_url"):
+                proj_url = str(pdata["oda_converter_url"]).strip().rstrip("/")
+                # Never pair global bearer token with a project URL pointing to a different origin
+                if global_url and _oda_url_origin(proj_url) == _oda_url_origin(global_url):
+                    return (proj_url, global_tok)
+                return (proj_url, "")
+        except Exception as exc:
+            print(f"[ease_cad] WARNING: failed to parse project config {proj_path}: {exc}", file=sys.stderr)
+
+    return (global_url, global_tok)
+
+
+def _local_oda_timeout_s() -> float:
+    raw = os.environ.get("ODA_CONVERT_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    return 120.0
 
 
 def _convert_via_remote_oda(
@@ -832,11 +874,12 @@ def _convert_via_remote_oda(
     target_ext: str,
     acad_version: str = "ACAD2018",
     timeout_s: float = 120.0,
+    max_response_bytes: int = 150 * 1024 * 1024,
 ) -> Optional[bytes]:
     """Convert DXF<->DWG via an optional self-hosted headless ODA HTTP endpoint.
 
     Triggered when ODA_CONVERTER_URL is set or oda_converter_url is stored in
-    global config.json. Env vars always win over config.json. Setting
+    global/project config. Env vars always win over config files. Setting
     ODA_CONVERTER_URL="" explicitly disables remote ODA. Respects ODA_MODE
     ('auto', 'remote', 'local').
     """
@@ -847,7 +890,7 @@ def _convert_via_remote_oda(
     env_url_present = "ODA_CONVERTER_URL" in os.environ
     env_url = (os.environ.get("ODA_CONVERTER_URL") or "").strip().rstrip("/")
     env_tok = (os.environ.get("ODA_CONVERTER_TOKEN") or "").strip()
-    cfg_url, cfg_tok = _read_oda_config_fallback()
+    cfg_url, cfg_tok = _read_oda_config_fallback(start_dir=src_path.parent)
 
     if env_url_present:
         if not env_url:
@@ -875,9 +918,10 @@ def _convert_via_remote_oda(
     query = urllib.parse.urlencode({"from": src_ext, "to": dst_ext, "version": acad_version})
     url = f"{base_url.rstrip('/')}/convert?{query}"
 
+    safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", src_path.name).strip("_") or f"model.{src_ext}"
     headers = {
         "Content-Type": "application/octet-stream",
-        "X-Filename": src_path.name,
+        "X-Filename": safe_filename,
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -889,15 +933,19 @@ def _convert_via_remote_oda(
     try:
         with opener.open(req, timeout=timeout_s) as resp:
             status = getattr(resp, "status", 200)
-            body = resp.read()
+            body = resp.read(max_response_bytes + 1)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace").strip()
+        detail = exc.read(65536).decode("utf-8", errors="replace").strip()
         raise RuntimeError(
             f"Remote ODA converter failed (HTTP {exc.code}) at {safe_host}: {detail or exc.reason}"
         ) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Remote ODA converter unreachable at {safe_host}: {exc.reason}") from exc
 
+    if len(body) > max_response_bytes:
+        raise RuntimeError(
+            f"Remote ODA converter response from {safe_host} exceeded maximum allowed size ({max_response_bytes} bytes)."
+        )
     if status != 200:
         raise RuntimeError(f"Remote ODA converter returned unexpected HTTP {status} at {safe_host}.")
     if not body:
@@ -938,6 +986,7 @@ def convert_dxf_to_dwg(
 
     dwg_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
+    timeout_s = _local_oda_timeout_s()
     with tempfile.TemporaryDirectory(prefix="ease_oda_") as tmp:
         in_dir = Path(tmp) / "in"
         out_dir = Path(tmp) / "out"
@@ -955,7 +1004,17 @@ def convert_dxf_to_dwg(
             "1",
             f"*{dxf_path.suffix}",
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False, env=_oda_env())
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=_oda_env(),
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Local ODA File Converter timed out after {timeout_s:g}s.") from exc
         produced = out_dir / (dxf_path.stem + ".dwg")
         if result.returncode != 0 or not produced.is_file():
             raise RuntimeError(
@@ -980,9 +1039,13 @@ def convert_dwg_to_temp_dxf(dwg_path: Union[str, Path]) -> Tuple[Path, tempfile.
     remote_bytes = _convert_via_remote_oda(src, "dxf", acad_version="ACAD2018")
     if remote_bytes is not None:
         tmp = tempfile.TemporaryDirectory(prefix="ease_dwg_")
-        dxf_out = Path(tmp.name) / (src.stem + ".dxf")
-        dxf_out.write_bytes(remote_bytes)
-        return dxf_out, tmp
+        try:
+            dxf_out = Path(tmp.name) / (src.stem + ".dxf")
+            dxf_out.write_bytes(remote_bytes)
+            return dxf_out, tmp
+        except Exception:
+            tmp.cleanup()
+            raise
 
     oda = find_oda_converter()
     if oda is None:
@@ -993,6 +1056,7 @@ def convert_dwg_to_temp_dxf(dwg_path: Union[str, Path]) -> Tuple[Path, tempfile.
             "(see references/self-host-oda.md)."
         )
     t0 = time.monotonic()
+    timeout_s = _local_oda_timeout_s()
     tmp = tempfile.TemporaryDirectory(prefix="ease_dwg_")
     try:
         in_dir = Path(tmp.name) / "in"
@@ -1010,7 +1074,17 @@ def convert_dwg_to_temp_dxf(dwg_path: Union[str, Path]) -> Tuple[Path, tempfile.
             "1",
             f"*{src.suffix}",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, env=_oda_env())
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=_oda_env(),
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Local ODA File Converter timed out after {timeout_s:g}s.") from exc
         dxf_out = out_dir / (src.stem + ".dxf")
         if res.returncode != 0 or not dxf_out.is_file():
             raise RuntimeError(f"ODA conversion to DXF failed: {res.stderr or res.stdout}")

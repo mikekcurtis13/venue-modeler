@@ -5,6 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
 ARG ODA_DEB_URL="https://www.opendesign.com/guestfiles/get?filename=ODAFileConverter_QT6_lnxX64_11dll.deb"
+ARG ODA_DEB_SHA256=""
 
 # Install Python, Xvfb fallback, and Qt6 / OpenGL / XCB runtime libraries
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -47,9 +48,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libnss3 \
       libgomp1 \
     && curl -fsSL -o /tmp/oda.deb "${ODA_DEB_URL}" \
+    && ( [ -z "${ODA_DEB_SHA256}" ] || echo "${ODA_DEB_SHA256}  /tmp/oda.deb" | sha256sum -c - ) \
     && apt-get install -y --no-install-recommends /tmp/oda.deb \
     && rm -f /tmp/oda.deb \
     && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -m -s /usr/sbin/nologin oda \
     && (command -v ODAFileConverter || ls -la /usr/bin/ODA* /opt/ODA* 2>/dev/null) \
     && (ODA_REAL=$(find /usr/bin/ODAFileConverter* /opt/ODAFileConverter* -type f -name ODAFileConverter 2>/dev/null | head -n1); \
         ODA_DIR=$(dirname "${ODA_REAL}"); \
@@ -57,7 +60,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         LD_LIBRARY_PATH="${ODA_DIR}:${LD_LIBRARY_PATH:-}" ldd "${ODA_REAL}" | grep "not found" || echo "No missing direct shared libraries")
 
 WORKDIR /app
-COPY server.py /app/server.py
+COPY --chown=oda:oda server.py /app/server.py
+USER oda
 
 EXPOSE 8080
 CMD ["python3", "/app/server.py"]

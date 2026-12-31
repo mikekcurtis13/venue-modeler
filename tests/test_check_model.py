@@ -695,6 +695,18 @@ def test_single_file_viewer_server_isolates_html_only(tmp_path: Path):
         except urllib.error.HTTPError as exc:
             assert exc.code == 403
 
+        # Missing Origin header must also be rejected with 403
+        no_origin = urllib.request.Request(
+            f"http://127.0.0.1:{port}/open-external",
+            data=b"",
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(no_origin, timeout=5)
+            raise AssertionError("Expected 403 when Origin header is omitted")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+
         # Unknown POST path -> 404
         bad_post = urllib.request.Request(f"http://127.0.0.1:{port}/other", data=b"", method="POST")
         try:

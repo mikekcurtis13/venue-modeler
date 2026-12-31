@@ -64,7 +64,9 @@ def test_oda_server_auth_health_validation_and_convert(monkeypatch: pytest.Monke
         monkeypatch.setattr(mod, "API_TOKEN", "topsecret")
         code, body = _get(f"{base}/health")
         assert code == 200
-        assert json.loads(body)["status"] == "ok"
+        health_json = json.loads(body)
+        assert health_json["status"] == "ok"
+        assert "oda_bin" not in health_json
 
         code, _ = _post(f"{base}/convert?from=dxf&to=dwg", b"abc", {"Authorization": "Bearer nope"})
         assert code == 401

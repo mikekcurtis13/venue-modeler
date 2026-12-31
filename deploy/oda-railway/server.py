@@ -170,7 +170,7 @@ class Handler(BaseHTTPRequestHandler):
         if not oda_bin:
             self._send_json(503, {"status": "error", "error": "ODAFileConverter binary not found"})
             return
-        self._send_json(200, {"status": "ok", "oda_bin": oda_bin})
+        self._send_json(200, {"status": "ok"})
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -219,43 +219,44 @@ class Handler(BaseHTTPRequestHandler):
             self._send_text(400, f"Payload must be between 1 and {MAX_BYTES} bytes.")
             return
 
-        sem = _CONVERT_SEM
-        acquired = sem.acquire(timeout=QUEUE_TIMEOUT_S)
-        if not acquired:
-            self._send_text(429, "Server busy: too many concurrent conversions. Retry shortly.")
-            return
         try:
+            self.connection.settimeout(READ_TIMEOUT_S)
+        except OSError:
+            pass
+
+        with tempfile.TemporaryDirectory(prefix="oda_") as tmp:
+            in_dir = Path(tmp) / "in"
+            out_dir = Path(tmp) / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            in_file = in_dir / f"model.{src_fmt}"
+            out_file = out_dir / f"model.{dst_fmt}"
+
+            # Stream request body directly to disk BEFORE acquiring conversion semaphore
+            # so slow uploads do not tie up active ODA conversion slots.
+            remaining = length
             try:
-                self.connection.settimeout(READ_TIMEOUT_S)
+                with in_file.open("wb") as fh:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        remaining -= len(chunk)
             except OSError:
-                pass
+                self._send_text(408, "Timed out reading request body.")
+                return
 
-            with tempfile.TemporaryDirectory(prefix="oda_") as tmp:
-                in_dir = Path(tmp) / "in"
-                out_dir = Path(tmp) / "out"
-                in_dir.mkdir()
-                out_dir.mkdir()
-                in_file = in_dir / f"model.{src_fmt}"
-                out_file = out_dir / f"model.{dst_fmt}"
+            if remaining != 0:
+                self._send_text(400, "Incomplete request body.")
+                return
 
-                # Stream request body directly to disk instead of buffering MAX_BYTES in RAM.
-                remaining = length
-                try:
-                    with in_file.open("wb") as fh:
-                        while remaining > 0:
-                            chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
-                            if not chunk:
-                                break
-                            fh.write(chunk)
-                            remaining -= len(chunk)
-                except OSError:
-                    self._send_text(408, "Timed out reading request body.")
-                    return
-
-                if remaining != 0:
-                    self._send_text(400, "Incomplete request body.")
-                    return
-
+            sem = _CONVERT_SEM
+            acquired = sem.acquire(timeout=QUEUE_TIMEOUT_S)
+            if not acquired:
+                self._send_text(429, "Server busy: too many concurrent conversions. Retry shortly.")
+                return
+            try:
                 try:
                     res = _run_oda(oda_bin, in_dir, out_dir, src_fmt, dst_fmt, version)
                 except subprocess.TimeoutExpired:
@@ -275,8 +276,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 with out_file.open("rb") as fh:
                     shutil.copyfileobj(fh, self.wfile, length=STREAM_CHUNK_BYTES)
-        finally:
-            sem.release()
+            finally:
+                sem.release()
 
     def log_message(self, format: str, *args) -> None:
         # Log method, path, status without printing Authorization headers or secrets.

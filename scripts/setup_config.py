@@ -421,7 +421,71 @@ def reset_config(
     return None
 
 
-def check_oda_status(timeout_s: float = 5.0) -> Dict[str, Any]:
+def _find_local_oda_stdlib() -> Optional[Path]:
+    """Locate local ODA File Converter across Windows, macOS, and Linux (stdlib-only)."""
+    import glob
+    import platform
+    import re
+    import shutil
+
+    def _ver_key(p: Path) -> Tuple[int, ...]:
+        nums = [int(m) for m in re.findall(r"\d+", p.parent.name)]
+        return tuple(nums) if nums else (0,)
+
+    env_path = os.environ.get("ODA_FILE_CONVERTER", "").strip()
+    if env_path:
+        p = Path(env_path).expanduser()
+        if p.is_file():
+            return p
+
+    system = platform.system()
+    candidates: List[Path] = []
+    if system == "Windows":
+        for root in (
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ):
+            if not root:
+                continue
+            pattern = os.path.join(root, "ODA", "ODAFileConverter*", "ODAFileConverter.exe")
+            for match in glob.glob(pattern):
+                candidates.append(Path(match))
+        candidates.sort(key=_ver_key, reverse=True)
+        which = shutil.which("ODAFileConverter")
+        if which:
+            candidates.append(Path(which))
+    elif system == "Darwin":
+        mac_paths = [
+            Path("/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter"),
+            Path.home() / "Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter",
+        ]
+        candidates.extend(p for p in mac_paths if p.is_file())
+        which = shutil.which("ODAFileConverter")
+        if which:
+            candidates.append(Path(which))
+    else:
+        which = shutil.which("ODAFileConverter")
+        if which:
+            candidates.append(Path(which))
+        for p in (Path("/usr/bin/ODAFileConverter"), Path("/usr/local/bin/ODAFileConverter")):
+            if p.is_file():
+                candidates.append(p)
+        versioned: List[Path] = []
+        for pattern in (
+            "/usr/bin/ODAFileConverter*/ODAFileConverter",
+            "/opt/ODAFileConverter*/ODAFileConverter",
+        ):
+            for match in glob.glob(pattern):
+                p = Path(match)
+                if p.is_file():
+                    versioned.append(p)
+        versioned.sort(key=_ver_key, reverse=True)
+        candidates.extend(versioned)
+
+    return candidates[0] if candidates else None
+
+
+def check_oda_status(timeout_s: float = 5.0, start_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     """Inspect effective ODA backend configuration, local binary, and remote /health."""
     raw_mode = os.environ.get("ODA_MODE", "auto").strip().lower() or "auto"
     if raw_mode not in ("auto", "remote", "local"):
@@ -431,32 +495,36 @@ def check_oda_status(timeout_s: float = 5.0) -> Dict[str, Any]:
     env_url = os.environ.get("ODA_CONVERTER_URL", "").strip().rstrip("/")
     env_tok = os.environ.get("ODA_CONVERTER_TOKEN", "").strip()
 
-    global_cfg: Dict[str, Any] = {}
-    gp = get_global_config_path()
+    cfg_url = ""
+    cfg_tok = ""
+    cfg_source = "global_config"
     cfg_error: Optional[str] = None
-    if gp.is_file():
-        try:
-            global_cfg = _read_config_file(gp)
-        except ValueError as exc:
-            cfg_error = str(exc)
-
-    cfg_url = str(global_cfg.get("oda_converter_url") or "").strip().rstrip("/")
-    cfg_tok = str(global_cfg.get("oda_converter_token") or "").strip()
+    try:
+        merged = load_config(start_dir=start_dir, include_secrets=True)
+        cfg_url = str(merged.get("oda_converter_url") or "").strip().rstrip("/")
+        cfg_tok = str(merged.get("oda_converter_token") or "").strip()
+        if merged.get("project_path"):
+            proj_data = _read_config_file(Path(merged["project_path"]))
+            if proj_data.get("oda_converter_url"):
+                cfg_source = "project_config"
+    except ValueError as exc:
+        cfg_error = str(exc)
 
     remote_url = ""
     remote_tok = ""
     remote_source = "none"
-    if env_url_present:
-        if env_url:
-            remote_url = normalize_oda_url(env_url)
-            remote_tok = env_tok or (cfg_tok if cfg_url and _url_origin(cfg_url) == _url_origin(remote_url) else "")
-            remote_source = "env"
-        else:
-            remote_source = "disabled (ODA_CONVERTER_URL='')"
-    elif cfg_url:
-        remote_url = cfg_url
-        remote_tok = env_tok or cfg_tok
-        remote_source = "global_config"
+    if raw_mode != "local":
+        if env_url_present:
+            if env_url:
+                remote_url = normalize_oda_url(env_url)
+                remote_tok = env_tok or (cfg_tok if cfg_url and _url_origin(cfg_url) == _url_origin(remote_url) else "")
+                remote_source = "env"
+            else:
+                remote_source = "disabled (ODA_CONVERTER_URL='')"
+        elif cfg_url:
+            remote_url = cfg_url
+            remote_tok = env_tok or cfg_tok
+            remote_source = cfg_source
 
     remote_health = "not_checked"
     remote_error: Optional[str] = cfg_error
@@ -474,7 +542,7 @@ def check_oda_status(timeout_s: float = 5.0) -> Dict[str, Any]:
                     remote_health = f"http_{code}"
         except urllib.error.HTTPError as exc:
             remote_health = f"http_{exc.code}"
-            remote_error = exc.read().decode("utf-8", errors="replace").strip() or str(exc.reason)
+            remote_error = exc.read(65536).decode("utf-8", errors="replace").strip() or str(exc.reason)
         except urllib.error.URLError as exc:
             remote_health = "unreachable"
             remote_error = str(exc.reason)
@@ -482,21 +550,8 @@ def check_oda_status(timeout_s: float = 5.0) -> Dict[str, Any]:
             remote_health = "error"
             remote_error = str(exc)
 
-    # Detect local ODA without importing ezdxf/shapely
-    local_bin: Optional[str] = None
-    try:
-        import sys as _sys
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in _sys.path:
-            _sys.path.insert(0, scripts_dir)
-        from ease_cad import find_oda_converter
-
-        found = find_oda_converter()
-        local_bin = str(found) if found is not None else None
-    except Exception:
-        env_bin = os.environ.get("ODA_FILE_CONVERTER", "").strip()
-        if env_bin and Path(env_bin).is_file():
-            local_bin = env_bin
+    found_local = _find_local_oda_stdlib()
+    local_bin: Optional[str] = str(found_local) if found_local is not None else None
 
     if raw_mode == "local":
         active_backend = "local" if local_bin else "none"
@@ -538,9 +593,10 @@ def _print_human_config(
     print(f"Configured:      {'yes' if cfg['configured'] else 'no (using built-in defaults)'}")
     print(f"Units:           {cfg['units']}")
     print(f"Default targets: {', '.join(cfg['default_targets'])}")
-    if cfg.get("oda_converter_url"):
+    if cfg.get("oda_converter_url") or cfg.get("oda_converter_token_set"):
         tok_disp = cfg.get("oda_converter_token", "not set") if reveal_secrets else ("set (***)" if cfg.get("oda_converter_token_set") else "not set")
-        print(f"ODA URL:         {cfg['oda_converter_url']}")
+        if cfg.get("oda_converter_url"):
+            print(f"ODA URL:         {cfg['oda_converter_url']}")
         print(f"ODA Token:       {tok_disp}")
     print(f"Global file:     {cfg['global_path']}")
     if cfg["project_path"]:
@@ -560,6 +616,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--oda-url", help="Remote headless ODA converter base URL (e.g. https://...up.railway.app)")
     parser.add_argument("--oda-token", help="Bearer token for remote ODA converter (stored in global config with mode 0600)")
+    parser.add_argument("--oda-token-stdin", action="store_true", help="Read remote ODA bearer token from stdin (avoids shell history / ps exposure)")
+    parser.add_argument("--oda-token-prompt", action="store_true", help="Prompt securely via getpass for remote ODA bearer token")
     parser.add_argument("--clear-oda", action="store_true", help="Remove oda_converter_url and oda_converter_token from config")
     parser.add_argument("--reveal-secrets", action="store_true", help="Show unmasked oda_converter_token in --show / --json output")
     parser.add_argument(
@@ -574,6 +632,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        token_sources = sum(bool(x) for x in (args.oda_token is not None, args.oda_token_stdin, args.oda_token_prompt))
+        if token_sources > 1:
+            raise ValueError("Pass only one of --oda-token, --oda-token-stdin, or --oda-token-prompt.")
+        eff_oda_token = args.oda_token
+        if args.oda_token_stdin:
+            eff_oda_token = sys.stdin.read().strip()
+            if not eff_oda_token:
+                raise ValueError("No token received on stdin for --oda-token-stdin.")
+        elif args.oda_token_prompt:
+            import getpass
+
+            eff_oda_token = getpass.getpass("Remote ODA bearer token: ").strip()
+            if not eff_oda_token:
+                raise ValueError("Empty token entered for --oda-token-prompt.")
+
         if args.check_oda:
             info = check_oda_status()
             if args.json:
@@ -607,14 +680,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.units is not None
             or args.targets is not None
             or args.oda_url is not None
-            or args.oda_token is not None
+            or eff_oda_token is not None
             or args.clear_oda
         ):
             saved = save_config(
                 units=args.units,
                 default_targets=args.targets,
                 oda_url=args.oda_url,
-                oda_token=args.oda_token,
+                oda_token=eff_oda_token,
                 clear_oda=args.clear_oda,
                 project=args.project,
             )
@@ -636,9 +709,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if sys.stdin.isatty():
             cur = load_config()
-            u_in = input(f"Preferred units [ft/m] ({cur['units']}): ").strip()
-            t_default = ",".join(cur["default_targets"])
-            t_in = input(f"Default export targets (comma-separated) ({t_default}): ").strip()
+            try:
+                u_in = input(f"Preferred units [ft/m] ({cur['units']}): ").strip()
+                t_default = ",".join(cur["default_targets"])
+                t_in = input(f"Default export targets (comma-separated) ({t_default}): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nCancelled.", file=sys.stderr)
+                return 130
             eff_u = u_in if u_in else cur["units"]
             eff_t = t_in if t_in else t_default
             saved = save_config(units=eff_u, default_targets=eff_t, project=args.project)
@@ -654,6 +731,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
