@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import glob
+import json
 import math
 import os
 import platform
@@ -668,6 +669,31 @@ def _oda_env() -> Dict[str, str]:
     return env
 
 
+def _read_oda_config_fallback() -> Tuple[str, str]:
+    """Read optional remote ODA URL/token from global config.json (standalone, stdlib-only)."""
+    explicit = os.environ.get("ACOUSTIC_VENUE_CONFIG", "").strip()
+    if explicit:
+        cfg_path = Path(explicit).expanduser()
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg:
+            cfg_path = Path(xdg).expanduser() / "acoustic-venue-model" / "config.json"
+        else:
+            cfg_path = Path.home() / ".config" / "acoustic-venue-model" / "config.json"
+
+    if not cfg_path.is_file():
+        return ("", "")
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ("", "")
+        url = str(data.get("oda_converter_url") or "").strip().rstrip("/")
+        tok = str(data.get("oda_converter_token") or "").strip()
+        return (url, tok)
+    except Exception:
+        return ("", "")
+
+
 def _convert_via_remote_oda(
     src_path: Path,
     target_ext: str,
@@ -676,14 +702,24 @@ def _convert_via_remote_oda(
 ) -> Optional[bytes]:
     """Convert DXF<->DWG via an optional self-hosted headless ODA HTTP endpoint.
 
-    Triggered only when ODA_CONVERTER_URL is set and non-empty.
+    Triggered when ODA_CONVERTER_URL is set or oda_converter_url is stored in
+    global config.json. Env vars always win over config.json.
     Sends raw bytes via POST to:
-        {ODA_CONVERTER_URL}/convert?from=<src_ext>&to=<target_ext>&version=<acad_version>
-    with optional Authorization: Bearer <ODA_CONVERTER_TOKEN>.
-    Returns converted bytes on HTTP 200, or None when ODA_CONVERTER_URL is unset.
+        {base_url}/convert?from=<src_ext>&to=<target_ext>&version=<acad_version>
+    with optional Authorization: Bearer <token>.
+    Returns converted bytes on HTTP 200, or None when no remote endpoint is configured.
     """
-    base_url = (os.environ.get("ODA_CONVERTER_URL") or "").strip()
-    if not base_url:
+    env_url = (os.environ.get("ODA_CONVERTER_URL") or "").strip().rstrip("/")
+    env_tok = (os.environ.get("ODA_CONVERTER_TOKEN") or "").strip()
+    cfg_url, cfg_tok = _read_oda_config_fallback()
+
+    if env_url:
+        base_url = env_url
+        token = env_tok if env_tok else (cfg_tok if cfg_url == env_url else "")
+    elif cfg_url:
+        base_url = cfg_url
+        token = env_tok or cfg_tok
+    else:
         return None
 
     src_ext = src_path.suffix.lstrip(".").lower()
@@ -695,7 +731,6 @@ def _convert_via_remote_oda(
         "Content-Type": "application/octet-stream",
         "X-Filename": src_path.name,
     }
-    token = (os.environ.get("ODA_CONVERTER_TOKEN") or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
 

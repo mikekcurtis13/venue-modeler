@@ -11,16 +11,28 @@ If you want silent, headless `.dxf ↔ .dwg` conversion in the background, you c
 
 ---
 
-## Client Environment Variables
+## Ready-to-Deploy Railway Package (`deploy/oda-railway/`)
 
-Set these in your shell (or agent environment) to bypass local desktop ODA completely:
+This repository includes a ready-to-deploy, zero-binary container package at [`deploy/oda-railway/`](../deploy/oda-railway/) (`Dockerfile`, `server.py`, `railway.toml`, `README.md`) that downloads the official Linux ODA `.deb` at Docker build time, runs with `QT_QPA_PLATFORM=offscreen` (with automatic `xvfb-run -a` fallback), and fails closed (`HTTP 503`) unless `ODA_CONVERTER_TOKEN` is set.
+
+## Client Configuration
+
+Save your private endpoint and bearer token once in `~/.config/acoustic-venue-model/config.json` (written with mode `0600`, masked in `--show` output):
+
+```bash
+python scripts/setup_config.py \
+  --oda-url "https://your-private-oda.up.railway.app" \
+  --oda-token "replace-with-a-long-random-secret"
+```
+
+Or pass them as shell environment variables (env vars always override `config.json`):
 
 ```bash
 export ODA_CONVERTER_URL="https://your-private-oda.up.railway.app"
 export ODA_CONVERTER_TOKEN="replace-with-a-long-random-secret"
 ```
 
-When `ODA_CONVERTER_URL` is unset (the default), zero network requests are made and the toolkit uses local ODA File Converter as before.
+When neither `ODA_CONVERTER_URL` nor `oda_converter_url` is set (the default), zero network requests are made and the toolkit uses local ODA File Converter as before.
 
 ### HTTP Contract
 
