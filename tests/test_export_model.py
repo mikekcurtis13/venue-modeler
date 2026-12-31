@@ -361,3 +361,57 @@ def test_focus3_worksheet_shapes_rake_balcony_lshape_and_underlay(tmp_path: Path
     img = mpimg.imread(str(png_p))
     px_aspect = img.shape[1] / img.shape[0]
     assert abs(world_aspect - px_aspect) < 0.02
+
+
+def test_canonical_ease5_invariants_focus_ids_and_single_pass(tmp_path: Path, monkeypatch):
+    """Canonical ease5 stays inches+polyface under --units m, Focus IDs stay unique, multi-target extracts once."""
+    import ezdxf
+    import export_model
+
+    m = RoomModel(units="ft")
+    outline = [(-20, -40), (20, -40), (20, 10), (-20, 10)]
+    m.floor(outline, z=0.0, layer="FLOOR")
+    m.walls_around(outline, z_bottom=0.0, z_top=20.0, layer="WALLS")
+    m.ceiling(outline, z=20.0, layer="CEILING")
+    # Put rectangles BEFORE pentagons to reproduce the old Z03/Z04 collision bug
+    m.audience([(-15, -35), (15, -35), (15, -20), (-15, -20)], z=0.0, layer="AUDIENCE FLOOR")
+    m.audience([(-15, -18), (15, -18), (15, -5), (-15, -5)], z=0.0, layer="AUDIENCE FLOOR")
+    m.audience([(-18, -18), (-16, -18), (-16, -5), (-17, -2), (-18, -5)], z=0.0, layer="AUDIENCE FLOOR")
+    m.audience([(16, -18), (18, -18), (18, -5), (17, -2), (16, -5)], z=0.0, layer="AUDIENCE FLOOR")
+
+    src = tmp_path / "canon.dxf"
+    m.save_dxf(src)
+
+    # --targets ease5 --3dface rejected
+    with pytest.raises(ValueError, match="polyface"):
+        export_for_target(src, "ease5", out_dir=tmp_path / "bad", force_3dface=True)
+
+    # Mixed export with --units m keeps ease5 in inches ($INSUNITS=1) while secondary target uses m ($INSUNITS=6)
+    rc = export_main([str(src), "--targets", "ease5,dxf-3dface", "--units", "m", "--out-dir", str(tmp_path / "mix")])
+    assert rc == 0
+    ease_doc = ezdxf.readfile(str(tmp_path / "mix" / "canon_ease5.dxf"))
+    face_doc = ezdxf.readfile(str(tmp_path / "mix" / "canon_dxf-3dface.dxf"))
+    assert int(ease_doc.header.get("$INSUNITS", 0)) == 1
+    assert all(e.dxftype() == "POLYLINE" for e in ease_doc.modelspace())
+    assert int(face_doc.header.get("$INSUNITS", 0)) == 6
+
+    # Focus 3 IDs must be strictly unique even with mixed rects + pentagons
+    f3_dir = tmp_path / "f3_ids"
+    assert export_main([str(src), "--targets", "ease-focus-3", "--out-dir", str(f3_dir)]) == 0
+    rows = list(csv.DictReader((f3_dir / "canon_ease_focus_3_zones.csv").open(encoding="utf-8")))
+    ids = [r["Zone ID"] for r in rows]
+    assert len(ids) == 4
+    assert len(set(ids)) == 4
+    assert ids == ["Z01", "Z02", "Z03", "Z04"]
+
+    # Multi-target CLI calls extract_model_faces exactly ONCE
+    calls = {"n": 0}
+    orig_extract = export_model.extract_model_faces
+
+    def counting_extract(*args, **kwargs):
+        calls["n"] += 1
+        return orig_extract(*args, **kwargs)
+
+    monkeypatch.setattr(export_model, "extract_model_faces", counting_extract)
+    assert export_main([str(src), "--targets", "fulcrum,jbl,obj,dae", "--out-dir", str(tmp_path / "once")]) == 0
+    assert calls["n"] == 1

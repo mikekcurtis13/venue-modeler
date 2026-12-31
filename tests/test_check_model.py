@@ -524,3 +524,181 @@ def test_cli_flag_precedence_and_html_viewer_safety(tmp_path: Path):
     check_model_main([str(p_std), "--no-preview"])
     assert not (tmp_path / "std_preview.png").is_file()
     assert not (tmp_path / "std_viewer.html").is_file()
+
+
+def test_diff_reports_layer_area_and_bbox_when_face_counts_match(tmp_path: Path):
+    """Changing panel inset size without changing face count must appear in diff_models."""
+    from check_model import diff_models
+
+    def build_room(panel_w: float, out_path: Path):
+        m = RoomModel(units="ft")
+        outline = [(-20, -20), (20, -20), (20, 20), (-20, 20)]
+        m.floor(outline, z=0.0, layer="FLOOR")
+        m.ceiling(outline, z=15.0, layer="CEILING")
+        m.wall_with_bands(
+            (20, -20), (20, 20), 0.0, 15.0,
+            bands=[(5.0, 5.0 + panel_w, 4.0, 8.0, "ACOUSTIC PANEL")],
+            layer="WALLS",
+            normal=(-1, 0, 0),
+        )
+        m.walls_around([(-20, -20), (20, -20), (20, 20), (-20, 20)], 0.0, 15.0, layer="WALLS", skip_edges=[1])
+        m.save_dxf(out_path)
+
+    p1 = tmp_path / "r1.dxf"
+    p2 = tmp_path / "r2.dxf"
+    build_room(10.0, p1)
+    build_room(20.0, p2)
+
+    r1 = check_model(p1)
+    r2 = check_model(p2)
+    diff = diff_models(r1, r2)
+    assert diff["face_count_delta"] == 0
+    assert diff["layer_count_deltas"]["ACOUSTIC PANEL"]["delta"] == 0
+    assert "ACOUSTIC PANEL" in diff["changed_geometry_layers"]
+    ad = diff["layer_area_deltas_ft2"]["ACOUSTIC PANEL"]
+    assert abs(ad["baseline"] - 40.0) < 0.1
+    assert abs(ad["current"] - 80.0) < 0.1
+    assert abs(ad["delta"] - 40.0) < 0.1
+
+
+def test_malformed_polyface_fails_qa_strictly(tmp_path: Path):
+    """A corrupt polyface with out-of-range face index must fail QA with handle/layer error."""
+    import ezdxf
+
+    m = RoomModel(units="ft")
+    outline = [(-20, -40), (20, -40), (20, 10), (-20, 10)]
+    m.floor(outline, z=0.0)
+    m.ceiling(outline, z=20.0)
+    m.walls_around(outline, z_bottom=0.0, z_top=20.0)
+    p = tmp_path / "corrupt.dxf"
+    m.save_dxf(p)
+
+    doc = ezdxf.readfile(str(p))
+    msp = doc.modelspace()
+    bad = msp.add_polyface(dxfattribs={"layer": "BAD_PANEL"})
+    bad.append_vertices([(0, 0, 0), (12, 0, 0), (12, 12, 0)])
+    # Corrupt face record referencing out-of-range vertex index 99
+    rec = bad._new_compound_entity(
+        "VERTEX",
+        dxfattribs={
+            "flags": 128,
+            "location": (0, 0, 0),
+            "vtx0": 1,
+            "vtx1": 2,
+            "vtx2": 99,
+            "vtx3": 0,
+        },
+    )
+    bad.vertices.append(rec)
+    doc.saveas(str(p))
+
+    rep = check_model(p)
+    assert not rep.passed
+    assert any("BAD_PANEL" in e and "handle=" in e for e in rep.errors)
+
+
+def test_viewer_normal_arrow_interior_and_safe_title_substitution(tmp_path: Path):
+    """Normal arrow on concave U-shape starts inside polygon; __MODEL_JSON__ in title is safe."""
+    from shapely.geometry import Point, Polygon
+    from viewer_html import _build_viewer_payload, render_html_viewer
+    from check_model import extract_model_faces
+
+    m = RoomModel(units="ft")
+    # U-shaped cap whose arithmetic mean lies in the empty notch!
+    u_pts = [(-10, 0), (-6, 0), (-6, 8), (6, 8), (6, 0), (10, 0), (10, 10), (-10, 10)]
+    m.floor(u_pts, z=0.0, layer="FOH")
+    p = tmp_path / "ushape.dxf"
+    m.save_dxf(p)
+
+    faces, _, _ = extract_model_faces(p)
+    rep = check_model(p, outdoor=True)
+    payload = _build_viewer_payload(faces, rep, "Test __MODEL_JSON__ Venue")
+    normals = payload["layers"][0]["normals"]
+    origin_xy = (normals[0], normals[1])
+    assert Polygon(u_pts).covers(Point(origin_xy)), f"Arrow origin {origin_xy} outside U-shape!"
+
+    html_out = tmp_path / "safe.html"
+    render_html_viewer(faces, rep, html_out, title="Test __MODEL_JSON__ Venue")
+    txt = html_out.read_text(encoding="utf-8")
+    assert "<title>Test __MODEL_JSON__ Venue</title>" in txt
+    assert 'id="btn-toggle-layers"' in txt
+    assert 'id="btn-toggle-qa"' in txt
+    assert 'id="btn-external"' in txt
+
+
+def test_single_file_viewer_server_isolates_html_only(tmp_path: Path):
+    """_create_single_file_server serves only target HTML, 404s siblings, and safely handles /open-external."""
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from viewer_html import _create_single_file_server
+
+    html_file = tmp_path / "Room Model_viewer.html"
+    sibling_file = tmp_path / "secret.txt"
+    html_bytes = b"<!DOCTYPE html><html><title>OK</title></html>"
+    html_file.write_bytes(html_bytes)
+    sibling_file.write_text("do not expose", encoding="utf-8")
+
+    opened = []
+    server, url = _create_single_file_server(
+        html_file,
+        host="127.0.0.1",
+        port=0,
+        open_fn=lambda u: opened.append(u),
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            assert resp.status == 200
+            assert "text/html" in resp.headers.get("Content-Type", "")
+            assert resp.read() == html_bytes
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.read() == html_bytes
+
+        for bad_path in ("/secret.txt", "/../secret.txt", "/favicon.ico"):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{bad_path}", timeout=5)
+                raise AssertionError(f"Expected 404 for {bad_path}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 404
+
+        # Valid POST /open-external invokes open_fn with viewer URL
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/open-external",
+            data=b"",
+            headers={"Origin": f"http://127.0.0.1:{port}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read())["ok"] is True
+        assert opened == [url]
+
+        # Foreign Origin rejected with 403
+        bad_origin = urllib.request.Request(
+            f"http://127.0.0.1:{port}/open-external",
+            data=b"",
+            headers={"Origin": "https://evil.example"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_origin, timeout=5)
+            raise AssertionError("Expected 403 for foreign Origin")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+
+        # Unknown POST path -> 404
+        bad_post = urllib.request.Request(f"http://127.0.0.1:{port}/other", data=b"", method="POST")
+        try:
+            urllib.request.urlopen(bad_post, timeout=5)
+            raise AssertionError("Expected 404 for /other")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()

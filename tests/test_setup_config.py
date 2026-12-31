@@ -224,3 +224,46 @@ def test_oda_config_permissions_masking_project_guard_and_clear(
     assert cleared["units"] == "ft"
     assert cleared["default_targets"] == ["ease5"]
 
+
+def test_oda_url_validation_and_token_cleared_on_origin_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    from setup_config import load_config, normalize_oda_url
+
+    monkeypatch.chdir(tmp_path)
+
+    # Reject insecure non-loopback http://, credentials in URL, missing host
+    for bad in ("http://remote.example.com", "https://user:pass@oda.example.com", "https://", "https://oda.example.com?x=1"):
+        with pytest.raises(ValueError):
+            normalize_oda_url(bad)
+
+    # Allow https:// and loopback http://
+    assert normalize_oda_url("https://oda.example.com/") == "https://oda.example.com"
+    assert normalize_oda_url("http://127.0.0.1:8080/") == "http://127.0.0.1:8080"
+    assert normalize_oda_url("http://localhost:8080") == "http://localhost:8080"
+
+    # Changing saved URL origin without a new token clears the stale token
+    save_config(oda_url="https://one.example.test", oda_token="tok-one")
+    assert load_config()["oda_converter_token_set"] is True
+    save_config(oda_url="https://two.example.test")
+    changed = load_config()
+    assert changed["oda_converter_url"] == "https://two.example.test"
+    assert changed["oda_converter_token_set"] is False
+
+    # Project-local URL override to a different origin hides global token
+    save_config(oda_url="https://global.example.test", oda_token="global-tok")
+    (tmp_path / ".venue-modeler.json").write_text(
+        json.dumps({"oda_converter_url": "https://other.example.test"}),
+        encoding="utf-8",
+    )
+    merged = load_config(start_dir=tmp_path)
+    assert merged["oda_converter_url"] == "https://other.example.test"
+    assert merged["oda_converter_token_set"] is False
+
+    # --check-oda --json runs cleanly with zero live network call when unconfigured
+    (tmp_path / ".venue-modeler.json").unlink()
+    save_config(clear_oda=True)
+    setup_main(["--check-oda", "--json"])
+    info = json.loads(capsys.readouterr().out)
+    assert "active_backend" in info and "oda_mode" in info and info["remote_url"] is None
+

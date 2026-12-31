@@ -15,8 +15,11 @@ import hmac
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -26,8 +29,14 @@ API_TOKEN = os.environ.get("ODA_CONVERTER_TOKEN", "").strip()
 REQUIRE_TOKEN = os.environ.get("REQUIRE_TOKEN", "1").strip().lower() not in ("0", "false", "no")
 MAX_BYTES = int(os.environ.get("MAX_BYTES", str(100 * 1024 * 1024)))
 CONVERT_TIMEOUT_S = int(os.environ.get("CONVERT_TIMEOUT_S", "120"))
+MAX_CONCURRENT = max(1, int(os.environ.get("ODA_MAX_CONCURRENT", "2")))
+QUEUE_TIMEOUT_S = max(0.0, float(os.environ.get("ODA_QUEUE_TIMEOUT_S", "10")))
+READ_TIMEOUT_S = max(1.0, float(os.environ.get("ODA_READ_TIMEOUT_S", "30")))
+STREAM_CHUNK_BYTES = 1024 * 1024
 ALLOWED_FORMATS = ("dxf", "dwg")
 ALLOWED_VERSIONS = ("ACAD2010", "ACAD2013", "ACAD2018")
+
+_CONVERT_SEM = threading.BoundedSemaphore(MAX_CONCURRENT)
 
 
 def find_oda_binary() -> Optional[str]:
@@ -58,6 +67,37 @@ def find_oda_binary() -> Optional[str]:
     return None
 
 
+def _run_proc_with_timeout(
+    cmd: list[str],
+    env: dict[str, str],
+    timeout_s: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command in its own process group so timeout kills Xvfb/ODA children."""
+    if timeout_s <= 0:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=0)
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def _run_oda(
     oda_bin: str,
     in_dir: Path,
@@ -66,7 +106,7 @@ def _run_oda(
     dst_fmt: str,
     version: str,
 ) -> subprocess.CompletedProcess[str]:
-    """Run ODA offscreen first, falling back to xvfb-run if available."""
+    """Run ODA offscreen first, falling back to xvfb-run within one shared deadline."""
     base_cmd = [
         oda_bin,
         str(in_dir),
@@ -78,22 +118,17 @@ def _run_oda(
         f"*.{src_fmt}",
     ]
     out_file = out_dir / f"model.{dst_fmt}"
+    deadline = time.monotonic() + CONVERT_TIMEOUT_S
 
     env_offscreen = os.environ.copy()
     env_offscreen["QT_QPA_PLATFORM"] = "offscreen"
-    res = subprocess.run(
-        base_cmd,
-        env=env_offscreen,
-        capture_output=True,
-        text=True,
-        timeout=CONVERT_TIMEOUT_S,
-        check=False,
-    )
+    res = _run_proc_with_timeout(base_cmd, env_offscreen, max(0.01, deadline - time.monotonic()))
     if res.returncode == 0 and out_file.is_file() and out_file.stat().st_size > 0:
         return res
 
     xvfb = shutil.which("xvfb-run")
-    if not xvfb:
+    remaining = deadline - time.monotonic()
+    if not xvfb or remaining <= 0.1:
         return res
 
     # Clean partial output before retrying under virtual X11 display
@@ -101,14 +136,7 @@ def _run_oda(
         out_file.unlink()
     env_xcb = os.environ.copy()
     env_xcb["QT_QPA_PLATFORM"] = "xcb"
-    return subprocess.run(
-        [xvfb, "-a", *base_cmd],
-        env=env_xcb,
-        capture_output=True,
-        text=True,
-        timeout=CONVERT_TIMEOUT_S,
-        check=False,
-    )
+    return _run_proc_with_timeout([xvfb, "-a", *base_cmd], env_xcb, remaining)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -134,6 +162,9 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path != "/health":
             self._send_text(404, "Not found")
+            return
+        if REQUIRE_TOKEN and not API_TOKEN:
+            self._send_json(503, {"status": "error", "error": "ODA_CONVERTER_TOKEN required but unset"})
             return
         oda_bin = find_oda_binary()
         if not oda_bin:
@@ -166,6 +197,9 @@ class Handler(BaseHTTPRequestHandler):
         if src_fmt not in ALLOWED_FORMATS or dst_fmt not in ALLOWED_FORMATS:
             self._send_text(400, "Query parameters 'from' and 'to' must be 'dxf' or 'dwg'.")
             return
+        if src_fmt == dst_fmt:
+            self._send_text(400, "Query parameters 'from' and 'to' must differ.")
+            return
         if version not in ALLOWED_VERSIONS:
             self._send_text(400, f"Unsupported version '{version}'. Allowed: {', '.join(ALLOWED_VERSIONS)}.")
             return
@@ -185,37 +219,64 @@ class Handler(BaseHTTPRequestHandler):
             self._send_text(400, f"Payload must be between 1 and {MAX_BYTES} bytes.")
             return
 
-        payload = self.rfile.read(length)
-        if len(payload) != length:
-            self._send_text(400, "Incomplete request body.")
+        sem = _CONVERT_SEM
+        acquired = sem.acquire(timeout=QUEUE_TIMEOUT_S)
+        if not acquired:
+            self._send_text(429, "Server busy: too many concurrent conversions. Retry shortly.")
             return
-
-        with tempfile.TemporaryDirectory(prefix="oda_") as tmp:
-            in_dir = Path(tmp) / "in"
-            out_dir = Path(tmp) / "out"
-            in_dir.mkdir()
-            out_dir.mkdir()
-            in_file = in_dir / f"model.{src_fmt}"
-            out_file = out_dir / f"model.{dst_fmt}"
-            in_file.write_bytes(payload)
-
+        try:
             try:
-                res = _run_oda(oda_bin, in_dir, out_dir, src_fmt, dst_fmt, version)
-            except subprocess.TimeoutExpired:
-                self._send_text(504, f"ODA conversion timed out after {CONVERT_TIMEOUT_S}s.")
-                return
+                self.connection.settimeout(READ_TIMEOUT_S)
+            except OSError:
+                pass
 
-            if res.returncode != 0 or not out_file.is_file() or out_file.stat().st_size == 0:
-                diag = (res.stderr or res.stdout or f"ODA exited {res.returncode} with no output").strip()
-                self._send_text(500, diag)
-                return
+            with tempfile.TemporaryDirectory(prefix="oda_") as tmp:
+                in_dir = Path(tmp) / "in"
+                out_dir = Path(tmp) / "out"
+                in_dir.mkdir()
+                out_dir.mkdir()
+                in_file = in_dir / f"model.{src_fmt}"
+                out_file = out_dir / f"model.{dst_fmt}"
 
-            data = out_file.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+                # Stream request body directly to disk instead of buffering MAX_BYTES in RAM.
+                remaining = length
+                try:
+                    with in_file.open("wb") as fh:
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            remaining -= len(chunk)
+                except OSError:
+                    self._send_text(408, "Timed out reading request body.")
+                    return
+
+                if remaining != 0:
+                    self._send_text(400, "Incomplete request body.")
+                    return
+
+                try:
+                    res = _run_oda(oda_bin, in_dir, out_dir, src_fmt, dst_fmt, version)
+                except subprocess.TimeoutExpired:
+                    self._send_text(504, f"ODA conversion timed out after {CONVERT_TIMEOUT_S}s.")
+                    return
+
+                if res.returncode != 0 or not out_file.is_file() or out_file.stat().st_size == 0:
+                    diag = (res.stderr or res.stdout or f"ODA exited {res.returncode} with no output").strip()
+                    print(f"[oda-server] conversion failed ({src_fmt}->{dst_fmt}): {diag}", flush=True)
+                    self._send_text(500, f"ODA conversion failed (exit {res.returncode}).")
+                    return
+
+                out_size = out_file.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(out_size))
+                self.end_headers()
+                with out_file.open("rb") as fh:
+                    shutil.copyfileobj(fh, self.wfile, length=STREAM_CHUNK_BYTES)
+        finally:
+            sem.release()
 
     def log_message(self, format: str, *args) -> None:
         # Log method, path, status without printing Authorization headers or secrets.

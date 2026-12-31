@@ -31,11 +31,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import ezdxf
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 from shapely.geometry import LineString, Polygon
 from shapely.ops import unary_union
@@ -66,7 +61,17 @@ LAYER_COLORS: Dict[str, str] = {
     "FOH": "#E57373",             # Coral red
     "SOFFIT": "#9FA8DA",          # Soft indigo
     "AUDIENCE": "#DC2626",        # Crimson
+    "AUDIENCE FLOOR": "#DC2626",  # Crimson
+    "AUDIENCE TIERED": "#B91C1C", # Deeper crimson
+    "AUDIENCE BALCONY": "#E11D48",# Rose crimson
 }
+
+AUDIENCE_SUBLAYER_PALETTE = [
+    "#DC2626",
+    "#EA580C",
+    "#E11D48",
+    "#9F1239",
+]
 
 FALLBACK_PALETTE = [
     "#14B8A6",
@@ -83,7 +88,8 @@ def layer_color(layer: str) -> str:
     if upper in LAYER_COLORS:
         return LAYER_COLORS[upper]
     if upper.startswith("AUDIENCE"):
-        return LAYER_COLORS["AUDIENCE"]
+        idx = zlib.crc32(upper.encode("utf-8")) % len(AUDIENCE_SUBLAYER_PALETTE)
+        return AUDIENCE_SUBLAYER_PALETTE[idx]
     idx = zlib.crc32(upper.encode("utf-8")) % len(FALLBACK_PALETTE)
     return FALLBACK_PALETTE[idx]
 
@@ -143,6 +149,8 @@ class QAReport:
     defects: Dict[str, List[Dict[str, Any]]] = field(default_factory=_empty_defects)
     dimension_checks: List[Dict[str, Any]] = field(default_factory=list)
     measured_dims_ft: Dict[str, Optional[float]] = field(default_factory=dict)
+    layer_areas_ft2: Dict[str, float] = field(default_factory=dict)
+    layer_bboxes_ft: Dict[str, Dict[str, List[float]]] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -796,12 +804,22 @@ def check_model(
         three_d_face_count = 0
         unmerged_other = Counter()
         faces: List[ExtractedFace] = []
+        errors: List[str] = []
+        warnings: List[str] = []
         for ent in msp:
             dxftype = ent.dxftype()
             if dxftype == "3DFACE":
                 three_d_face_count += 1
             elif dxftype == "POLYLINE" and ent.is_poly_face_mesh:
-                ef = _extract_polyface(ent)
+                try:
+                    ef = _extract_polyface(ent, strict=True)
+                except ValueError as exc:
+                    handle = getattr(ent.dxf, "handle", "?")
+                    layer_name = getattr(ent.dxf, "layer", "?")
+                    errors.append(
+                        f"Malformed POLYLINE polyface (handle={handle}, layer='{layer_name}'): {exc}"
+                    )
+                    continue
                 if ef is not None:
                     ef.face_index = len(faces)
                     faces.append(ef)
@@ -812,8 +830,31 @@ def check_model(
         audience = [f for f in faces if f.is_audience]
         layer_counts = dict(sorted(Counter(f.layer for f in faces).items()))
 
-        errors: List[str] = []
-        warnings: List[str] = []
+        # Per-layer surface areas (ft^2) and XYZ bounding boxes (ft) when units are inches
+        layer_areas_ft2: Dict[str, float] = {}
+        layer_bboxes_ft: Dict[str, Dict[str, List[float]]] = {}
+        if units_ok and faces:
+            layer_groups: Dict[str, List[ExtractedFace]] = defaultdict(list)
+            for f in faces:
+                layer_groups[f.layer].append(f)
+            for lyr in sorted(layer_groups):
+                grp = layer_groups[lyr]
+                area_in2 = 0.0
+                pts_list = []
+                for f in grp:
+                    arr = np.asarray(f.vertices, dtype=float)
+                    if arr.size:
+                        pts_list.append(arr)
+                    for i0, i1, i2 in f.triangles:
+                        area_in2 += 0.5 * float(np.linalg.norm(np.cross(arr[i1] - arr[i0], arr[i2] - arr[i0])))
+                layer_areas_ft2[lyr] = round(area_in2 / 144.0, 2)
+                if pts_list:
+                    stacked = np.vstack(pts_list) / 12.0
+                    layer_bboxes_ft[lyr] = {
+                        "x": [round(float(stacked[:, 0].min()), 3), round(float(stacked[:, 0].max()), 3)],
+                        "y": [round(float(stacked[:, 1].min()), 3), round(float(stacked[:, 1].max()), 3)],
+                        "z": [round(float(stacked[:, 2].min()), 3), round(float(stacked[:, 2].max()), 3)],
+                    }
 
         if not units_ok:
             errors.append(f"$INSUNITS is {units_code} (expected 1 = inches).")
@@ -1011,6 +1052,14 @@ def check_model(
             vol_out = abs(enclosed_vol_ft3)
             vol_status = "unreliable"
             vol_note = "UNRELIABLE — model has overlapping coplanar faces"
+        elif not units_ok:
+            vol_out = enclosed_vol_ft3
+            vol_status = "unreliable"
+            vol_note = "UNRELIABLE — $INSUNITS is not 1 (inches)"
+        elif non_planar > 0:
+            vol_out = enclosed_vol_ft3
+            vol_status = "unreliable"
+            vol_note = "UNRELIABLE — model has non-planar faces"
         elif resting_contact_edges > 0:
             vol_out = enclosed_vol_ft3
             vol_status = "approximate"
@@ -1071,6 +1120,8 @@ def check_model(
             defects=defects,
             dimension_checks=dimension_checks,
             measured_dims_ft=measured_dims,
+            layer_areas_ft2=layer_areas_ft2,
+            layer_bboxes_ft=layer_bboxes_ft,
         )
 
         # Render HTML viewer AFTER final QAReport is built so badge & checks match
@@ -1159,6 +1210,46 @@ def diff_models(baseline: QAReport, current: QAReport) -> Dict[str, Any]:
     b_status = "PASS" if baseline.passed else "FAIL"
     c_status = "PASS" if current.passed else "FAIL"
 
+    layer_area_deltas_ft2: Dict[str, Dict[str, Optional[float]]] = {}
+    layer_bbox_deltas_ft: Dict[str, Dict[str, float]] = {}
+    changed_layers_geometry: List[str] = []
+    if dims_valid:
+        for lyr in all_layers:
+            b_area = baseline.layer_areas_ft2.get(lyr)
+            c_area = current.layer_areas_ft2.get(lyr)
+            if b_area is not None or c_area is not None:
+                ba = float(b_area or 0.0)
+                ca = float(c_area or 0.0)
+                da = round(ca - ba, 2)
+                dp = round((da / ba) * 100.0, 2) if ba > 1e-6 else None
+                layer_area_deltas_ft2[lyr] = {
+                    "baseline": round(ba, 2),
+                    "current": round(ca, 2),
+                    "delta": da,
+                    "delta_pct": dp,
+                }
+                if abs(da) > 0.1 and lyr not in added_layers and lyr not in removed_layers:
+                    changed_layers_geometry.append(lyr)
+            b_bb = baseline.layer_bboxes_ft.get(lyr)
+            c_bb = current.layer_bboxes_ft.get(lyr)
+            if b_bb and c_bb:
+                bb_d = {
+                    "x_min": round(float(c_bb["x"][0] - b_bb["x"][0]), 3),
+                    "x_max": round(float(c_bb["x"][1] - b_bb["x"][1]), 3),
+                    "y_min": round(float(c_bb["y"][0] - b_bb["y"][0]), 3),
+                    "y_max": round(float(c_bb["y"][1] - b_bb["y"][1]), 3),
+                    "z_min": round(float(c_bb["z"][0] - b_bb["z"][0]), 3),
+                    "z_max": round(float(c_bb["z"][1] - b_bb["z"][1]), 3),
+                }
+                layer_bbox_deltas_ft[lyr] = bb_d
+                if (
+                    any(abs(v) > 0.02 for v in bb_d.values())
+                    and lyr not in added_layers
+                    and lyr not in removed_layers
+                    and lyr not in changed_layers_geometry
+                ):
+                    changed_layers_geometry.append(lyr)
+
     return {
         "baseline_path": baseline.path,
         "current_path": current.path,
@@ -1170,7 +1261,10 @@ def diff_models(baseline: QAReport, current: QAReport) -> Dict[str, Any]:
         "removed_layers": removed_layers,
         "changed_count_layers": changed_count_layers,
         "unchanged_count_layers": unchanged_count_layers,
+        "changed_geometry_layers": changed_layers_geometry,
         "layer_count_deltas": layer_count_deltas,
+        "layer_area_deltas_ft2": layer_area_deltas_ft2,
+        "layer_bbox_deltas_ft": layer_bbox_deltas_ft,
         "bbox_deltas_ft": bbox_deltas_ft,
         "volume_delta_ft3": vol_delta_ft3,
         "volume_delta_pct": vol_delta_pct,
@@ -1195,6 +1289,8 @@ def _plot_defect_edges(
     """Draw highlighted defect edges on all 4 views, marking point-collapsed projections."""
     if not edges:
         return
+    import matplotlib.pyplot as plt
+
     legend_handles[label] = plt.Line2D(
         [0],
         [0],
@@ -1244,6 +1340,12 @@ def render_preview(
     defects: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Path:
     """Render a 4-view PNG preview (Plan, Front Elevation, Side Section, 3D Isometric)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig = plt.figure(figsize=(14, 10), dpi=140)
     fig.suptitle(f"EASE Room Model Preview — {title}", fontsize=13, fontweight="bold")
@@ -1433,16 +1535,33 @@ def _print_diff(diff: Dict[str, Any]) -> None:
         print(f"Volume Δ:   {diff['volume_delta_ft3']:+,.1f} ft^3{pct}")
     else:
         print(f"Volume Δ:   {diff['volume_diff_note']}")
-    print("Layer counts (count-only):")
+    area_deltas = diff.get("layer_area_deltas_ft2") or {}
+    bbox_deltas = diff.get("layer_bbox_deltas_ft") or {}
+    geom_changed = set(diff.get("changed_geometry_layers") or [])
+    print("Layer breakdown:")
     for lyr, info in diff["layer_count_deltas"].items():
         tag = ""
         if lyr in diff["added_layers"]:
             tag = " [ADDED]"
         elif lyr in diff["removed_layers"]:
             tag = " [REMOVED]"
+        elif lyr in geom_changed and info["delta"] == 0:
+            tag = " [GEOMETRY CHANGED]"
         elif info["delta"] == 0:
-            tag = " [unchanged count]"
-        print(f"  - {lyr}: {info['baseline']} -> {info['current']} ({info['delta']:+d}){tag}")
+            tag = " [unchanged]"
+        extra = ""
+        a_info = area_deltas.get(lyr)
+        if a_info is not None:
+            pct = f" ({a_info['delta_pct']:+.2f}%)" if a_info.get("delta_pct") is not None else ""
+            extra = f" | area {a_info['baseline']:.1f} -> {a_info['current']:.1f} ft^2{pct}"
+        print(f"  - {lyr}: {info['baseline']} -> {info['current']} ({info['delta']:+d}){extra}{tag}")
+        bb = bbox_deltas.get(lyr)
+        if bb and any(abs(v) > 0.02 for v in bb.values()):
+            print(
+                f"      bbox Δ: X [{bb['x_min']:+.2f}, {bb['x_max']:+.2f}] "
+                f"Y [{bb['y_min']:+.2f}, {bb['y_max']:+.2f}] "
+                f"Z [{bb['z_min']:+.2f}, {bb['z_max']:+.2f}] ft"
+            )
 
 
 def _print_sanity_receipt(report: QAReport) -> None:

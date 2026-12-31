@@ -22,7 +22,9 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -669,6 +671,107 @@ def _oda_env() -> Dict[str, str]:
     return env
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _oda_url_origin(url: str) -> Tuple[str, str, int]:
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _validate_remote_oda_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("ODA_CONVERTER_URL must not contain embedded username/password credentials.")
+    if not host or scheme not in ("http", "https"):
+        raise ValueError(
+            f"Invalid ODA_CONVERTER_URL '{url}'. Must be a valid https:// URL "
+            "(or http:// for localhost/127.0.0.1/::1)."
+        )
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing insecure http:// ODA_CONVERTER_URL '{url}'. "
+            "Use https:// for remote hosts (http:// is allowed only for loopback development)."
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Invalid ODA_CONVERTER_URL '{url}'. Omit query parameters and fragments.")
+    return cleaned
+
+
+def _sanitize_oda_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    if port is None or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _oda_mode() -> str:
+    mode = os.environ.get("ODA_MODE", "auto").strip().lower() or "auto"
+    if mode not in ("auto", "remote", "local"):
+        raise ValueError(f"Invalid ODA_MODE '{mode}'. Expected 'auto', 'remote', or 'local'.")
+    return mode
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects so bearer tokens are never forwarded cross-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing redirect (HTTP {code}) from remote ODA endpoint.",
+            headers,
+            fp,
+        )
+
+
+def _validate_converted_cad_payload(body: bytes, target_ext: str, base_url: str) -> None:
+    ext = target_ext.lstrip(".").lower()
+    if ext == "dwg":
+        if len(body) < 6 or not body[:4] == b"AC10":
+            raise RuntimeError(
+                f"Remote ODA converter at {_sanitize_oda_url(base_url)} returned invalid DWG payload "
+                "(missing AC10 header signature)."
+            )
+    elif ext == "dxf":
+        head = body[:4096].decode("latin-1", errors="ignore")
+        tail = body[-4096:].decode("latin-1", errors="ignore")
+        if "SECTION" not in head or "EOF" not in tail:
+            raise RuntimeError(
+                f"Remote ODA converter at {_sanitize_oda_url(base_url)} returned invalid DXF payload "
+                "(missing SECTION/EOF markers)."
+            )
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".oda_", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _read_oda_config_fallback() -> Tuple[str, str]:
     """Read optional remote ODA URL/token from global config.json (standalone, stdlib-only)."""
     explicit = (
@@ -689,11 +792,13 @@ def _read_oda_config_fallback() -> Tuple[str, str]:
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
+            print(f"[ease_cad] WARNING: config file {cfg_path} is not a JSON object; ignoring.", file=sys.stderr)
             return ("", "")
         url = str(data.get("oda_converter_url") or "").strip().rstrip("/")
         tok = str(data.get("oda_converter_token") or "").strip()
         return (url, tok)
-    except Exception:
+    except Exception as exc:
+        print(f"[ease_cad] WARNING: failed to parse config file {cfg_path}: {exc}", file=sys.stderr)
         return ("", "")
 
 
@@ -706,25 +811,40 @@ def _convert_via_remote_oda(
     """Convert DXF<->DWG via an optional self-hosted headless ODA HTTP endpoint.
 
     Triggered when ODA_CONVERTER_URL is set or oda_converter_url is stored in
-    global config.json. Env vars always win over config.json.
-    Sends raw bytes via POST to:
-        {base_url}/convert?from=<src_ext>&to=<target_ext>&version=<acad_version>
-    with optional Authorization: Bearer <token>.
-    Returns converted bytes on HTTP 200, or None when no remote endpoint is configured.
+    global config.json. Env vars always win over config.json. Setting
+    ODA_CONVERTER_URL="" explicitly disables remote ODA. Respects ODA_MODE
+    ('auto', 'remote', 'local').
     """
+    mode = _oda_mode()
+    if mode == "local":
+        return None
+
+    env_url_present = "ODA_CONVERTER_URL" in os.environ
     env_url = (os.environ.get("ODA_CONVERTER_URL") or "").strip().rstrip("/")
     env_tok = (os.environ.get("ODA_CONVERTER_TOKEN") or "").strip()
     cfg_url, cfg_tok = _read_oda_config_fallback()
 
-    if env_url:
-        base_url = env_url
-        token = env_tok if env_tok else (cfg_tok if cfg_url == env_url else "")
+    if env_url_present:
+        if not env_url:
+            if mode == "remote":
+                raise RuntimeError("ODA_MODE=remote requested, but ODA_CONVERTER_URL is empty.")
+            return None
+        base_url = _validate_remote_oda_url(env_url)
+        token = env_tok if env_tok else (
+            cfg_tok if cfg_url and _oda_url_origin(cfg_url) == _oda_url_origin(base_url) else ""
+        )
     elif cfg_url:
-        base_url = cfg_url
+        base_url = _validate_remote_oda_url(cfg_url)
         token = env_tok or cfg_tok
     else:
+        if mode == "remote":
+            raise RuntimeError(
+                "ODA_MODE=remote requested, but no remote ODA URL is configured "
+                "(set ODA_CONVERTER_URL or run setup_config.py --oda-url)."
+            )
         return None
 
+    safe_host = _sanitize_oda_url(base_url)
     src_ext = src_path.suffix.lstrip(".").lower()
     dst_ext = target_ext.lstrip(".").lower()
     query = urllib.parse.urlencode({"from": src_ext, "to": dst_ext, "version": acad_version})
@@ -739,22 +859,31 @@ def _convert_via_remote_oda(
 
     data = src_path.read_bytes()
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             status = getattr(resp, "status", 200)
             body = resp.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace").strip()
         raise RuntimeError(
-            f"Remote ODA converter failed (HTTP {exc.code}) at {base_url}: {detail or exc.reason}"
+            f"Remote ODA converter failed (HTTP {exc.code}) at {safe_host}: {detail or exc.reason}"
         ) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Remote ODA converter unreachable at {base_url}: {exc.reason}") from exc
+        raise RuntimeError(f"Remote ODA converter unreachable at {safe_host}: {exc.reason}") from exc
 
     if status != 200:
-        raise RuntimeError(f"Remote ODA converter returned unexpected HTTP {status} at {base_url}.")
+        raise RuntimeError(f"Remote ODA converter returned unexpected HTTP {status} at {safe_host}.")
     if not body:
-        raise RuntimeError(f"Remote ODA converter returned empty response from {base_url}.")
+        raise RuntimeError(f"Remote ODA converter returned empty response from {safe_host}.")
+    _validate_converted_cad_payload(body, target_ext, base_url)
+    elapsed = time.monotonic() - t0
+    print(
+        f"[ease_cad] ODA remote ({safe_host}) {src_ext}->{dst_ext} "
+        f"{elapsed:.2f}s ({len(data)/1024:.1f} KB -> {len(body)/1024:.1f} KB)",
+        file=sys.stderr,
+    )
     return body
 
 
@@ -769,8 +898,7 @@ def convert_dxf_to_dwg(
 
     remote_bytes = _convert_via_remote_oda(dxf_path, "dwg", acad_version=acad_version)
     if remote_bytes is not None:
-        dwg_path.parent.mkdir(parents=True, exist_ok=True)
-        dwg_path.write_bytes(remote_bytes)
+        _atomic_write_bytes(dwg_path, remote_bytes)
         return dwg_path
 
     oda = find_oda_converter()
@@ -784,7 +912,7 @@ def convert_dxf_to_dwg(
         )
 
     dwg_path.parent.mkdir(parents=True, exist_ok=True)
-
+    t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="ease_oda_") as tmp:
         in_dir = Path(tmp) / "in"
         out_dir = Path(tmp) / "out"
@@ -809,7 +937,12 @@ def convert_dxf_to_dwg(
                 f"ODA File Converter failed (exit {result.returncode}): "
                 f"{result.stderr or result.stdout}"
             )
-        shutil.copy2(produced, dwg_path)
+        _atomic_write_bytes(dwg_path, produced.read_bytes())
+    elapsed = time.monotonic() - t0
+    print(
+        f"[ease_cad] ODA local ({oda.name}) dxf->dwg {elapsed:.2f}s",
+        file=sys.stderr,
+    )
     return dwg_path
 
 
@@ -834,6 +967,7 @@ def convert_dwg_to_temp_dxf(dwg_path: Union[str, Path]) -> Tuple[Path, tempfile.
             "or set ODA_CONVERTER_URL to a self-hosted headless ODA service "
             "(see references/self-host-oda.md)."
         )
+    t0 = time.monotonic()
     tmp = tempfile.TemporaryDirectory(prefix="ease_dwg_")
     try:
         in_dir = Path(tmp.name) / "in"
@@ -855,6 +989,11 @@ def convert_dwg_to_temp_dxf(dwg_path: Union[str, Path]) -> Tuple[Path, tempfile.
         dxf_out = out_dir / (src.stem + ".dxf")
         if res.returncode != 0 or not dxf_out.is_file():
             raise RuntimeError(f"ODA conversion to DXF failed: {res.stderr or res.stdout}")
+        elapsed = time.monotonic() - t0
+        print(
+            f"[ease_cad] ODA local ({oda.name}) dwg->dxf {elapsed:.2f}s",
+            file=sys.stderr,
+        )
         return dxf_out, tmp
     except Exception:
         tmp.cleanup()
@@ -960,7 +1099,7 @@ class RoomModel:
             in_pts_3d = _clean_ring_3d([self._to_in_pt(p) for p in inset_pts])
             for p in in_pts_3d:
                 dev = abs(float((np.array(p) - origin) @ cur_n))
-                if dev > 0.1:
+                if dev > 0.05:
                     raise ValueError(
                         f"Inset on layer '{inset_layer}' is not coplanar with host face "
                         f"(offset {dev:.3f} in)."
@@ -1179,6 +1318,108 @@ class RoomModel:
             created.append(self.floor(outline, z=z_top, layer=layer))
         if include_bottom:
             created.append(self.ceiling(outline, z=z_bottom, layer=layer))
+        return created
+
+    def wall_with_bands(
+        self,
+        p0: Point2D,
+        p1: Point2D,
+        z_bottom: ZSpec,
+        z_top: ZSpec,
+        bands: Sequence[Tuple[float, float, float, float, str]],
+        layer: str = "WALLS",
+        *,
+        normal: Optional[Sequence[float]] = None,
+        inside_point: Optional[Sequence[float]] = None,
+    ) -> List[Face]:
+        """Build a vertical wall with flush rectangular insets in wall-local (s, z) coords.
+
+        Each band is ``(s0, s1, z0, z1, band_layer)`` in model units, where ``s`` is
+        horizontal distance along ``p0 -> p1`` from ``p0`` and ``z`` is elevation.
+        """
+        x0, y0 = float(p0[0]), float(p0[1])
+        x1, y1 = float(p1[0]), float(p1[1])
+        dx, dy = x1 - x0, y1 - y0
+        length = math.hypot(dx, dy)
+        if length < 1e-6:
+            raise ValueError("wall_with_bands requires distinct endpoints p0 and p1.")
+        ux, uy = dx / length, dy / length
+        zb0 = self._eval_z(z_bottom, x0, y0)
+        zb1 = self._eval_z(z_bottom, x1, y1)
+        zt0 = self._eval_z(z_top, x0, y0)
+        zt1 = self._eval_z(z_top, x1, y1)
+        outer_pts = [(x0, y0, zb0), (x1, y1, zb1), (x1, y1, zt1), (x0, y0, zt0)]
+        insets = []
+        for s0, s1, z0, z1, band_layer in bands:
+            ax, ay = x0 + float(s0) * ux, y0 + float(s0) * uy
+            bx, by = x0 + float(s1) * ux, y0 + float(s1) * uy
+            insets.append(([(ax, ay, z0), (bx, by, z0), (bx, by, z1), (ax, ay, z1)], band_layer))
+        return self.face_with_insets(
+            outer_pts,
+            layer,
+            insets,
+            normal=normal,
+            inside_point=inside_point,
+        )
+
+    def gable_ceiling(
+        self,
+        outline_xy: Sequence[Point2D],
+        ridge_x: float,
+        z_ridge: float,
+        slope: float,
+        layer: str = "CEILING",
+    ) -> List[Face]:
+        """Split any convex or concave 2D footprint at ``x = ridge_x`` and emit sloped ceiling planes."""
+        poly = Polygon([(float(x), float(y)) for x, y in outline_xy])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if poly.is_empty:
+            raise ValueError("gable_ceiling received an empty outline.")
+        minx, miny, maxx, maxy = poly.bounds
+        pad = max(maxx - minx, maxy - miny, 1.0) * 2.0
+        rx = float(ridge_x)
+        zr = float(z_ridge)
+        sl = float(slope)
+        if sl < 0:
+            raise ValueError("gable_ceiling slope must be non-negative (rise per horizontal run).")
+
+        def z_fn(x: float, y: float) -> float:
+            return zr - sl * abs(x - rx)
+
+        created: List[Face] = []
+        # Left slope (x <= ridge_x): normal points +X slightly and -Z downward into room
+        left_box = Polygon([(minx - pad, miny - pad), (rx, miny - pad), (rx, maxy + pad), (minx - pad, maxy + pad)])
+        left_geom = _only_polygons(poly.intersection(left_box))
+        if left_geom is not None:
+            def _to_3d_left(pt: Point2D) -> Point3D:
+                return self._to_in_pt((pt[0], pt[1], z_fn(pt[0], pt[1])))
+
+            created.extend(
+                self._emit_shapely_geom(
+                    left_geom,
+                    layer.upper(),
+                    _to_3d_left,
+                    np.asarray((sl, 0.0, -1.0), dtype=float),
+                )
+            )
+
+        # Right slope (x >= ridge_x): normal points -X slightly and -Z downward into room
+        right_box = Polygon([(rx, miny - pad), (maxx + pad, miny - pad), (maxx + pad, maxy + pad), (rx, maxy + pad)])
+        right_geom = _only_polygons(poly.intersection(right_box))
+        if right_geom is not None:
+            def _to_3d_right(pt: Point2D) -> Point3D:
+                return self._to_in_pt((pt[0], pt[1], z_fn(pt[0], pt[1])))
+
+            created.extend(
+                self._emit_shapely_geom(
+                    right_geom,
+                    layer.upper(),
+                    _to_3d_right,
+                    np.asarray((-sl, 0.0, -1.0), dtype=float),
+                )
+            )
+
         return created
 
     def audience(self, outline: Sequence[Point2D], z: ZSpec = 0.0, layer: str = "AUDIENCE") -> Face:

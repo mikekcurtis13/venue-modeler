@@ -49,9 +49,18 @@ Every project arrives with different source material. Use the matching workflow 
 
 ## 3. Scanned (Raster) PDF Drawings
 
-- `vectors` will return 0 segments on a scanned PDF.
-- Use `pdf_tools.py render` at `--dpi 250` and calibrate the scale against the **longest** clear dimension string on the sheet (never a short door width) to minimize measurement error.
-- Always record the measured scale factor and any estimated dimensions as `[ASSUMED]` in `MODEL NOTES.txt`.
+- `vectors` and `text` return 0 results on image-only PDFs. `pdf_tools.py index` flags them as `[raster: N img, 0 text]`.
+- **Fast sheet triage:** Build labeled title-block contact sheets (auto-paginated) instead of opening 60-DPI whole-sheet thumbnails:
+  ```bash
+  python scripts/pdf_tools.py index "Arch_Set.pdf" --pages 1-60 --contact-sheet sheets.png --title-block bottom-right
+  ```
+- **Zoom before scale lock:** Use `--crop-norm rx0,ry0,rx1,ry1` (normalized `0..1` bottom-left coordinates) on `pdf_tools.py render`, then switch to calibrated `--crop x0,y0,x1,y1 --dpi 250`.
+- **Dual-axis scale calibration & skew check:** Measure the longest clear dimensioned string along both X and Y axes and pass both to `calibrate`:
+  ```bash
+  python scripts/pdf_tools.py calibrate --x-pts 940.32 --x-ft 106 --y-pts 252.90 --y-ft 28.3333 --nominal-in-per-ft 0.125 --skew-deg 0.38
+  ```
+  `calibrate` warns at `>0.5%` perpendicular disagreement (apply separate X/Y factors on large spans) and stops at `>3%`.
+- Always record scale factors, scan skew notes, source-sheet conflicts (e.g., two sections showing different heights), and estimated dimensions explicitly as `[SCALED]` or `[ASSUMED]` in `MODEL NOTES.txt`.
 
 ---
 

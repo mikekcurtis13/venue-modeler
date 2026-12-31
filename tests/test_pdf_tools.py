@@ -152,3 +152,42 @@ def test_index_and_calibrate(tmp_path: Path, capsys):
     assert cmd_calibrate(288.0, 32.0) == 0
     cal_out = capsys.readouterr().out
     assert "0.125000 in/ft" in cal_out
+    assert "1/8\" = 1'-0\"" in cal_out
+
+
+def test_raster_index_contact_sheet_dual_calibrate_and_crop_norm(tmp_path: Path, capsys):
+    from pdf_tools import cmd_calibrate, cmd_index, cmd_render
+
+    # Build a 3-page image-only raster PDF (no text, no vectors)
+    import numpy as np
+
+    pdf_path = tmp_path / "raster_set.pdf"
+    doc = pymupdf.open()
+    for _ in range(3):
+        page = doc.new_page(width=36 * 72, height=24 * 72)
+        arr = np.full((60, 90, 3), 240, dtype=np.uint8)
+        arr[-10:, -10:] = [20, 20, 20]
+        pix = pymupdf.Pixmap(pymupdf.csRGB, 90, 60, arr.tobytes(), False)
+        page.insert_image(page.rect, pixmap=pix)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    contact = tmp_path / "contacts.png"
+    assert cmd_index(pdf_path, None, pages_spec="1-2", contact_sheet=contact, cols=2, max_per_sheet=10) == 0
+    out = capsys.readouterr().out
+    assert "[raster: 1 img, 0 text]" in out
+    assert "Page   3" not in out
+    assert contact.is_file()
+
+    # Dual-axis calibration warns above 0.5% and exits 1 above 3.0%
+    assert cmd_calibrate(x_pts=940.32, x_ft=106.0, y_pts=252.90, y_ft=28.3333, nominal_in_per_ft=0.125, skew_deg=0.38) == 0
+    cal_dual = capsys.readouterr().out
+    assert "0.62%" in cal_dual and "WARN:" in cal_dual and "0.38 deg" in cal_dual
+
+    assert cmd_calibrate(x_pts=900.0, x_ft=100.0, y_pts=960.0, y_ft=100.0) == 1
+    assert "ERROR:" in capsys.readouterr().out
+
+    # --crop-norm works before scale is locked
+    out_png = tmp_path / "norm_crop.png"
+    assert cmd_render(pdf_path, 1, out_png, 0.125, 100, 10.0, crop_norm_str="0.5,0.0,1.0,0.5") == 0
+    assert out_png.is_file()

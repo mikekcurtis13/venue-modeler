@@ -46,172 +46,26 @@ When neither `ODA_CONVERTER_URL` nor `oda_converter_url` is set (the default), z
 
 ---
 
-## Minimal Container Recipe (`Dockerfile` + `server.py`)
-
-Download the Linux `.deb` package from [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter) into the same folder as these two files (rename or match `ODAFileConverter_*.deb`).
-
-### `server.py`
-
-```python
-import hmac
-import os
-import shutil
-import subprocess
-import tempfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from urllib.parse import parse_qs, urlparse
-
-ODA_BIN = os.environ.get("ODA_FILE_CONVERTER", "/usr/bin/ODAFileConverter")
-API_TOKEN = os.environ.get("ODA_CONVERTER_TOKEN", "")
-MAX_BYTES = 100 * 1024 * 1024  # 100 MB safety cap
-
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/health":
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ok")
-            return
-        self.send_error(404)
-
-    def do_POST(self):
-        parsed = urlparse(self.path)
-        if parsed.path != "/convert":
-            self.send_error(404)
-            return
-
-        if API_TOKEN:
-            auth = self.headers.get("Authorization", "")
-            expected = f"Bearer {API_TOKEN}"
-            if not hmac.compare_digest(auth, expected):
-                self.send_error(401, "Unauthorized")
-                return
-
-        qs = parse_qs(parsed.query)
-        src_fmt = (qs.get("from", [""])[0] or "").lower()
-        dst_fmt = (qs.get("to", [""])[0] or "").lower()
-        version = (qs.get("version", ["ACAD2018"])[0] or "ACAD2018").upper()
-
-        if src_fmt not in ("dxf", "dwg") or dst_fmt not in ("dxf", "dwg"):
-            self.send_error(400, "from/to must be dxf or dwg")
-            return
-        if version not in ("ACAD2010", "ACAD2013", "ACAD2018"):
-            self.send_error(400, "unsupported version")
-            return
-
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > MAX_BYTES:
-            self.send_error(400, "invalid Content-Length")
-            return
-        payload = self.rfile.read(length)
-
-        with tempfile.TemporaryDirectory(prefix="oda_") as tmp:
-            in_dir = Path(tmp) / "in"
-            out_dir = Path(tmp) / "out"
-            in_dir.mkdir()
-            out_dir.mkdir()
-            in_file = in_dir / f"model.{src_fmt}"
-            in_file.write_bytes(payload)
-
-            env = os.environ.copy()
-            env["QT_QPA_PLATFORM"] = "offscreen"
-            cmd = [
-                ODA_BIN,
-                str(in_dir),
-                str(out_dir),
-                version,
-                dst_fmt.upper(),
-                "0",
-                "1",
-                f"*.{src_fmt}",
-            ]
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
-            out_file = out_dir / f"model.{dst_fmt}"
-            if res.returncode != 0 or not out_file.is_file():
-                msg = (res.stderr or res.stdout or "ODA failed").encode("utf-8", errors="replace")
-                self.send_response(500)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(msg)))
-                self.end_headers()
-                self.wfile.write(msg)
-                return
-
-            data = out_file.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8080"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"Headless ODA server listening on :{port}", flush=True)
-    server.serve_forever()
-```
-
-### `Dockerfile`
-
-```dockerfile
-FROM debian:bookworm-slim
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    QT_QPA_PLATFORM=offscreen
-
-# Runtime libraries commonly required by Qt5/ODA File Converter on headless Linux
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3 \
-      libgl1 \
-      libegl1 \
-      libxcb1 \
-      libxcb-xinerama0 \
-      libxcb-cursor0 \
-      libxcb-icccm4 \
-      libxcb-image0 \
-      libxcb-keysyms1 \
-      libxcb-randr0 \
-      libxcb-render-util0 \
-      libxcb-shape0 \
-      libxkbcommon-x11-0 \
-      libfontconfig1 \
-      libfreetype6 \
-      libdbus-1-3 \
-      xvfb \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy the Linux .deb downloaded from opendesign.com into the build context
-COPY ODAFileConverter_*.deb /tmp/oda.deb
-RUN dpkg -i /tmp/oda.deb || apt-get -f install -y && rm -f /tmp/oda.deb
-
-WORKDIR /app
-COPY server.py /app/server.py
-
-EXPOSE 8080
-CMD ["python3", "/app/server.py"]
-```
-
----
-
 ## Deploying to Railway
 
-1. Create a **new private Railway project** and add this folder (`Dockerfile`, `server.py`, and the downloaded Linux `.deb`).
+1. Create a **new private Railway project** and deploy [`deploy/oda-railway/`](../deploy/oda-railway/) (`Dockerfile`, `server.py`, `railway.toml`).
 2. Set Railway variables:
-   - `ODA_CONVERTER_TOKEN`: a strong random token (`openssl rand -hex 32`)
-   - `QT_QPA_PLATFORM`: `offscreen`
-3. Generate a service domain (or keep it on a private Tailscale/VPN network) and set `ODA_CONVERTER_URL` and `ODA_CONVERTER_TOKEN` on your laptop.
-4. Test with a quick health check:
+   - `ODA_CONVERTER_TOKEN`: a strong random token (`openssl rand -hex 32`) — the server fails closed (`HTTP 503`) on both `/health` and `/convert` if unset when `REQUIRE_TOKEN=1` (default)
+   - `QT_QPA_PLATFORM`: `offscreen` (server automatically retries under `xvfb-run -a` inside one shared `CONVERT_TIMEOUT_S` deadline)
+   - Optional limits: `ODA_MAX_CONCURRENT` (default `2`), `ODA_QUEUE_TIMEOUT_S` (default `10`), `ODA_READ_TIMEOUT_S` (default `30`), `MAX_BYTES` (default `100 MB`)
+3. Generate a private service domain (or keep it on a private Tailscale/VPN network) and configure your laptop:
    ```bash
-   curl -fsS "$ODA_CONVERTER_URL/health"
+   python scripts/setup_config.py \
+     --oda-url "https://your-private-oda.up.railway.app" \
+     --oda-token "replace-with-a-long-random-secret"
+   python scripts/setup_config.py --check-oda
    ```
-5. If a Linux ODA build complains about missing X11 display inside `offscreen`, wrap `ODA_BIN` with `xvfb-run -a` inside `server.py`.
+4. Backend selection: set `ODA_MODE=remote` (fail instead of falling back to local desktop ODA), `ODA_MODE=local` (skip remote), or `ODA_MODE=auto` (default). Setting `ODA_CONVERTER_URL=""` explicitly disables remote ODA even if a URL is saved in `config.json`.
 
 ## Running Locally in Docker Instead (Zero Cloud)
 
 ```bash
-docker build -t headless-oda .
+docker build -t headless-oda ./deploy/oda-railway
 docker run --rm -p 127.0.0.1:8080:8080 -e ODA_CONVERTER_TOKEN=devtoken headless-oda
 export ODA_CONVERTER_URL="http://127.0.0.1:8080"
 export ODA_CONVERTER_TOKEN="devtoken"

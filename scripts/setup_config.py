@@ -18,6 +18,10 @@ import argparse
 import json
 import os
 import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -81,15 +85,60 @@ def normalize_units(units: str) -> str:
     return cleaned
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _url_origin(url: str) -> Tuple[str, str, int]:
+    """Return normalized (scheme, hostname, effective_port) for origin comparisons."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def sanitize_oda_url(url: str) -> str:
+    """Return scheme://host[:port] without path, query, or embedded credentials."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    if port is None or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
 def normalize_oda_url(url: str) -> str:
-    """Validate and normalize an http(s) remote ODA converter base URL."""
+    """Validate and normalize an ODA converter base URL.
+
+    Requires ``https://`` for remote hosts; permits ``http://`` only for
+    loopback development hosts (``localhost``, ``127.0.0.1``, ``::1``).
+    Rejects embedded credentials (``user:pass@``) and missing hostnames.
+    """
     if not isinstance(url, str):
-        raise ValueError(f"Invalid oda_converter_url {url!r}; expected http:// or https:// URL.")
+        raise ValueError(f"Invalid oda_converter_url {url!r}; expected https:// URL.")
     cleaned = url.strip().rstrip("/")
-    if not (cleaned.startswith("http://") or cleaned.startswith("https://")) or len(cleaned) <= 8:
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("oda_converter_url must not contain embedded username/password credentials.")
+    if not host or scheme not in ("http", "https"):
         raise ValueError(
-            f"Invalid oda_converter_url '{url}'. Must start with http:// or https://."
+            f"Invalid oda_converter_url '{url}'. Must be a valid https:// URL "
+            "(or http:// for localhost/127.0.0.1/::1)."
         )
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing insecure http:// oda_converter_url '{url}'. "
+            "Use https:// for remote hosts (http:// is allowed only for loopback development)."
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Invalid oda_converter_url '{url}'. Omit query parameters and fragments.")
     return cleaned
 
 
@@ -230,7 +279,11 @@ def load_config(
             if "default_targets" in p_data:
                 default_targets = p_data["default_targets"]
             if "oda_converter_url" in p_data:
-                oda_url = p_data["oda_converter_url"]
+                new_url = p_data["oda_converter_url"]
+                if oda_url is None or _url_origin(new_url) != _url_origin(oda_url):
+                    # Never attach global bearer credentials to a different project-local URL.
+                    oda_token = None
+                oda_url = new_url
             sources.append(proj_path)
 
     result: Dict[str, Any] = {
@@ -313,21 +366,56 @@ def save_config(
             payload["default_targets"] = list(DEFAULT_TARGETS)
 
     if not clear_oda:
-        eff_oda_url = normalize_oda_url(oda_url) if oda_url is not None else existing.get("oda_converter_url")
+        prev_oda_url = existing.get("oda_converter_url")
+        eff_oda_url = normalize_oda_url(oda_url) if oda_url is not None else prev_oda_url
+        origin_changed = (
+            oda_url is not None
+            and prev_oda_url is not None
+            and _url_origin(eff_oda_url) != _url_origin(prev_oda_url)
+        )
         if eff_oda_url is not None:
             payload["oda_converter_url"] = eff_oda_url
         if not project:
-            eff_oda_token = normalize_oda_token(oda_token) if oda_token is not None else existing.get("oda_converter_token")
+            if oda_token is not None:
+                eff_oda_token = normalize_oda_token(oda_token)
+            elif origin_changed:
+                # Clear stale token when switching the saved endpoint origin without a new token.
+                eff_oda_token = None
+            else:
+                eff_oda_token = existing.get("oda_converter_token")
             if eff_oda_token is not None:
                 payload["oda_converter_token"] = eff_oda_token
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    serialized = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
     if "oda_converter_token" in payload:
+        # Write privately via O_CREAT|0600 temp file + atomic replace (no world-readable window).
+        fd, tmp_name = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
         try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
     return target
 
 
@@ -343,6 +431,113 @@ def reset_config(
         target.unlink()
         return target
     return None
+
+
+def check_oda_status(timeout_s: float = 5.0) -> Dict[str, Any]:
+    """Inspect effective ODA backend configuration, local binary, and remote /health."""
+    raw_mode = os.environ.get("ODA_MODE", "auto").strip().lower() or "auto"
+    if raw_mode not in ("auto", "remote", "local"):
+        raise ValueError(f"Invalid ODA_MODE '{raw_mode}'. Expected auto, remote, or local.")
+
+    env_url_present = "ODA_CONVERTER_URL" in os.environ
+    env_url = os.environ.get("ODA_CONVERTER_URL", "").strip().rstrip("/")
+    env_tok = os.environ.get("ODA_CONVERTER_TOKEN", "").strip()
+
+    global_cfg: Dict[str, Any] = {}
+    gp = get_global_config_path()
+    cfg_error: Optional[str] = None
+    if gp.is_file():
+        try:
+            global_cfg = _read_config_file(gp)
+        except ValueError as exc:
+            cfg_error = str(exc)
+
+    cfg_url = str(global_cfg.get("oda_converter_url") or "").strip().rstrip("/")
+    cfg_tok = str(global_cfg.get("oda_converter_token") or "").strip()
+
+    remote_url = ""
+    remote_tok = ""
+    remote_source = "none"
+    if env_url_present:
+        if env_url:
+            remote_url = normalize_oda_url(env_url)
+            remote_tok = env_tok or (cfg_tok if cfg_url and _url_origin(cfg_url) == _url_origin(remote_url) else "")
+            remote_source = "env"
+        else:
+            remote_source = "disabled (ODA_CONVERTER_URL='')"
+    elif cfg_url:
+        remote_url = cfg_url
+        remote_tok = env_tok or cfg_tok
+        remote_source = "global_config"
+
+    remote_health = "not_checked"
+    remote_error: Optional[str] = cfg_error
+    remote_ok = False
+    if remote_url and raw_mode != "local":
+        health_url = f"{remote_url.rstrip('/')}/health"
+        req = urllib.request.Request(health_url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                code = getattr(resp, "status", 200)
+                if code == 200:
+                    remote_health = "ok"
+                    remote_ok = True
+                else:
+                    remote_health = f"http_{code}"
+        except urllib.error.HTTPError as exc:
+            remote_health = f"http_{exc.code}"
+            remote_error = exc.read().decode("utf-8", errors="replace").strip() or str(exc.reason)
+        except urllib.error.URLError as exc:
+            remote_health = "unreachable"
+            remote_error = str(exc.reason)
+        except OSError as exc:
+            remote_health = "error"
+            remote_error = str(exc)
+
+    # Detect local ODA without importing ezdxf/shapely
+    local_bin: Optional[str] = None
+    try:
+        import sys as _sys
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in _sys.path:
+            _sys.path.insert(0, scripts_dir)
+        from ease_cad import find_oda_converter
+
+        found = find_oda_converter()
+        local_bin = str(found) if found is not None else None
+    except Exception:
+        env_bin = os.environ.get("ODA_FILE_CONVERTER", "").strip()
+        if env_bin and Path(env_bin).is_file():
+            local_bin = env_bin
+
+    if raw_mode == "local":
+        active_backend = "local" if local_bin else "none"
+        ok = bool(local_bin)
+    elif raw_mode == "remote":
+        active_backend = "remote" if remote_url else "none"
+        ok = bool(remote_url and remote_ok)
+    else:
+        if remote_url:
+            active_backend = "remote"
+            ok = remote_ok
+        elif local_bin:
+            active_backend = "local"
+            ok = True
+        else:
+            active_backend = "none"
+            ok = False
+
+    return {
+        "ok": ok,
+        "oda_mode": raw_mode,
+        "active_backend": active_backend,
+        "remote_url": sanitize_oda_url(remote_url) if remote_url else None,
+        "remote_source": remote_source,
+        "remote_token_set": bool(remote_tok),
+        "remote_health": remote_health,
+        "remote_error": remote_error,
+        "local_binary": local_bin,
+    }
 
 
 def _print_human_config(
@@ -385,11 +580,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help=f"Read/write ./{PROJECT_CONFIG_NAME} instead of global config",
     )
     parser.add_argument("--show", action="store_true", help="Show effective merged configuration")
+    parser.add_argument("--check-oda", action="store_true", help="Check effective ODA backend, local binary, and remote /health status")
     parser.add_argument("--json", action="store_true", help="Output result as JSON")
     parser.add_argument("--reset", action="store_true", help="Remove global (or --project) config file")
     args = parser.parse_args(argv)
 
     try:
+        if args.check_oda:
+            info = check_oda_status()
+            if args.json:
+                print(json.dumps(info, indent=2))
+            else:
+                print("=== ODA Converter Status ===")
+                print(f"ODA_MODE:        {info['oda_mode']}")
+                print(f"Active backend:  {info['active_backend']}")
+                if info["remote_url"]:
+                    print(f"Remote URL:      {info['remote_url']} (source: {info['remote_source']})")
+                    print(f"Remote token:    {'set' if info['remote_token_set'] else 'not set'}")
+                    print(f"Remote health:   {info['remote_health']}")
+                    if info["remote_error"]:
+                        print(f"Remote detail:   {info['remote_error']}")
+                else:
+                    print("Remote URL:      not configured")
+                print(f"Local binary:    {info['local_binary'] or 'not found'}")
+            return 0 if info["ok"] else 1
+
         if args.reset:
             removed = reset_config(project=args.project)
             if args.json:
