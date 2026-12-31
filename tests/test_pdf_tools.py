@@ -6,8 +6,6 @@ import sys
 import numpy as np
 import pytest
 
-pymupdf = pytest.importorskip("pymupdf")
-
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -15,6 +13,7 @@ from pdf_tools import (
     _crop_ft_to_clip_rect,
     _parse_crop_ft,
     _pixmap_extent_ft,
+    _require_pymupdf,
     cmd_calibrate,
     cmd_index,
     cmd_render,
@@ -26,6 +25,7 @@ from pdf_tools import (
 
 def _make_rotated_cropbox_pdf(path: Path, rotation: int) -> Path:
     """Create a synthetic architectural sheet with an offset CropBox and /Rotate."""
+    pymupdf = pytest.importorskip("pymupdf")
     doc = pymupdf.open()
     page = doc.new_page(width=600, height=400)
     page.set_cropbox(pymupdf.Rect(50, 40, 450, 340))  # 400 x 300 pt visible area
@@ -42,6 +42,7 @@ def _make_rotated_cropbox_pdf(path: Path, rotation: int) -> Path:
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
 def test_vectors_text_and_crop_match_rendered_pixels_under_rotation(tmp_path: Path, capsys, rotation: int):
     """vectors, text, and render --crop must match actual rendered pixels at all 4 rotations."""
+    pymupdf = pytest.importorskip("pymupdf")
     pdf_path = _make_rotated_cropbox_pdf(tmp_path / f"sheet_{rotation}.pdf", rotation)
     scale = 0.25  # 1/4" = 1'-0" -> 18 pt/ft
     ppf = 72.0 * scale
@@ -130,12 +131,43 @@ def test_text_invalid_regex_exits_cleanly(tmp_path: Path):
     assert "Invalid --pattern regex" in str(exc.value)
 
 
-def test_parse_crop_and_bounds_validation():
+def test_parse_crop_and_bounds_validation_pure_python(capsys, monkeypatch):
+    """Pure-Python pdf_tools helpers run even when PyMuPDF is not installed."""
     assert _parse_crop_ft("10, 20, 50, 80") == (10.0, 20.0, 50.0, 80.0)
     for bad in ("10,20,30", "a,b,c,d", "nan,0,10,10", "10,0,10,10", "20,0,10,10", "0,20,10,10"):
         with pytest.raises(ValueError):
             _parse_crop_ft(bad)
 
+    # Single-axis and dual-axis calibrate work without PyMuPDF
+    assert cmd_calibrate(288.0, 32.0) == 0
+    cal_out = capsys.readouterr().out
+    assert "0.125000 in/ft" in cal_out
+    assert "1/8\" = 1'-0\"" in cal_out
+
+    assert cmd_calibrate(x_pts=940.32, x_ft=106.0, y_pts=252.90, y_ft=28.3333, nominal_in_per_ft=0.125, skew_deg=0.38) == 0
+    cal_dual = capsys.readouterr().out
+    assert "0.62%" in cal_dual and "WARN:" in cal_dual and "0.38 deg" in cal_dual
+
+    assert cmd_calibrate(x_pts=900.0, x_ft=100.0, y_pts=960.0, y_ft=100.0) == 1
+    assert "ERROR:" in capsys.readouterr().out
+
+    # Invalid calibrate inputs (NaN, skew >= 90, non-positive span_ft) raise SystemExit cleanly
+    with pytest.raises(SystemExit):
+        cmd_calibrate(float("nan"), 32.0)
+    with pytest.raises(SystemExit):
+        cmd_calibrate(x_pts=900.0, x_ft=100.0, y_pts=900.0, y_ft=100.0, skew_deg=90.0)
+    with pytest.raises(SystemExit):
+        cmd_calibrate(x_pts=900.0, x_ft=100.0, y_pts=900.0, y_ft=100.0, span_ft=0.0)
+
+    # Missing PyMuPDF raises a clean SystemExit with install instructions
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
+    monkeypatch.setitem(sys.modules, "fitz", None)
+    with pytest.raises(SystemExit, match="PyMuPDF"):
+        _require_pymupdf()
+
+
+def test_crop_ft_bounds_with_pymupdf():
+    pymupdf = pytest.importorskip("pymupdf")
     rect = pymupdf.Rect(0, 0, 144, 144)  # 16 x 16 ft at 1/8"=1' (9 pt/ft)
     with pytest.raises(ValueError):
         _crop_ft_to_clip_rect(rect, (50.0, 50.0, 60.0, 60.0), scale_in_per_ft=0.125)
@@ -149,18 +181,11 @@ def test_index_and_calibrate(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert "CLG" in out
 
-    assert cmd_calibrate(288.0, 32.0) == 0
-    cal_out = capsys.readouterr().out
-    assert "0.125000 in/ft" in cal_out
-    assert "1/8\" = 1'-0\"" in cal_out
-
 
 def test_raster_index_contact_sheet_dual_calibrate_and_crop_norm(tmp_path: Path, capsys):
-    from pdf_tools import cmd_calibrate, cmd_index, cmd_render
+    pymupdf = pytest.importorskip("pymupdf")
 
     # Build a 3-page image-only raster PDF (no text, no vectors)
-    import numpy as np
-
     pdf_path = tmp_path / "raster_set.pdf"
     doc = pymupdf.open()
     for _ in range(3):
@@ -178,14 +203,6 @@ def test_raster_index_contact_sheet_dual_calibrate_and_crop_norm(tmp_path: Path,
     assert "[raster: 1 img, 0 text]" in out
     assert "Page   3" not in out
     assert contact.is_file()
-
-    # Dual-axis calibration warns above 0.5% and exits 1 above 3.0%
-    assert cmd_calibrate(x_pts=940.32, x_ft=106.0, y_pts=252.90, y_ft=28.3333, nominal_in_per_ft=0.125, skew_deg=0.38) == 0
-    cal_dual = capsys.readouterr().out
-    assert "0.62%" in cal_dual and "WARN:" in cal_dual and "0.38 deg" in cal_dual
-
-    assert cmd_calibrate(x_pts=900.0, x_ft=100.0, y_pts=960.0, y_ft=100.0) == 1
-    assert "ERROR:" in capsys.readouterr().out
 
     # --crop-norm works before scale is locked
     out_png = tmp_path / "norm_crop.png"

@@ -246,3 +246,226 @@ def test_toolkit_cli_validation_and_edge_cases(tmp_path: Path, capsys):
     assert "cam.pitch = 0.05;" in html_text
     assert 'unitMode === "m" ? " (" + d.toFixed(2) + " ft)"' in html_text
 
+
+def test_inspect_cad_plot_walls_arc_circle_and_explode_blocks(tmp_path: Path, capsys):
+    """Cover inspect_cad plot, walls, --explode-blocks, and ARC/CIRCLE tessellation."""
+    from inspect_cad import main as inspect_main
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 2  # feet
+    blk = doc.blocks.new("ROOM_VIEW")
+    blk.add_line((0, 0), (40, 0), dxfattribs={"layer": "A-WALL"})
+    blk.add_arc((20, 0), radius=10.0, start_angle=0.0, end_angle=180.0, dxfattribs={"layer": "A-WALL"})
+    blk.add_circle((20, 15), radius=5.0, dxfattribs={"layer": "A-COLS"})
+    doc.modelspace().add_blockref("ROOM_VIEW", (10, 5, 0))
+    dxf_path = tmp_path / "revit_view.dxf"
+    doc.saveas(str(dxf_path))
+
+    # walls with --explode-blocks and layer filter emits CSV header + wall/arc segments
+    assert inspect_main(["walls", str(dxf_path), "--explode-blocks", "--layers", "A-WALL"]) == 0
+    wall_lines = capsys.readouterr().out.strip().splitlines()
+    assert wall_lines[0] == "layer,x0_ft,y0_ft,x1_ft,y1_ft,length_ft"
+    assert len(wall_lines) > 5  # line + tessellated arc segments
+    assert all(ln.startswith("A-WALL,") for ln in wall_lines[1:])
+
+    # plot writes PNG cleanly with --explode-blocks (includes ARC + CIRCLE)
+    out_png = tmp_path / "plan.png"
+    assert inspect_main(["plot", str(dxf_path), str(out_png), "--explode-blocks"]) == 0
+    assert out_png.is_file() and out_png.stat().st_size > 1000
+
+    # plot returns 1 when no segments match layer filter
+    assert inspect_main(["plot", str(dxf_path), str(tmp_path / "empty.png"), "--layers", "NONEXISTENT"]) == 1
+
+
+def test_merge_coplanar_cli_mesh_polyface_rotate_flip_and_hole(tmp_path: Path, capsys):
+    """Cover merge_coplanar main(), MESH/POLYLINE input, --rotate-z, --flip-normals, and holed faces."""
+    import numpy as np
+    from check_model import _extract_polyface
+    from merge_coplanar import main as merge_main
+
+    # 1. MESH + POLYLINE polyface input with --rotate-z 90, --flip-normals, and --layer-map
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 2  # feet
+    msp = doc.modelspace()
+    mesh = msp.add_mesh(dxfattribs={"layer": "RawFloor"})
+    with mesh.edit_data() as md:
+        md.vertices = [(0, 0, 0), (10, 0, 0), (10, 20, 0), (0, 20, 0)]
+        md.faces = [[0, 1, 2, 3]]
+    pf = msp.add_polyface(dxfattribs={"layer": "RawWall"})
+    pf.append_face([(0, 0, 0), (10, 0, 0), (10, 0, 8), (0, 0, 8)])
+
+    raw_dxf = tmp_path / "raw_mesh.dxf"
+    out_dxf = tmp_path / "merged_rot.dxf"
+    doc.saveas(str(raw_dxf))
+
+    rc = merge_main([
+        str(raw_dxf),
+        str(out_dxf),
+        "--in-units", "ft",
+        "--rotate-z", "90",
+        "--flip-normals",
+        "--layer-map", "RawFloor=FLOOR,RawWall=WALLS",
+    ])
+    assert rc == 0
+    assert out_dxf.is_file()
+    out_doc = ezdxf.readfile(str(out_dxf))
+    layers = {e.dxf.layer for e in out_doc.modelspace() if e.dxftype() == "POLYLINE"}
+    assert layers == {"FLOOR", "WALLS"}
+    # After 90 deg CCW rotation, +X (10 ft = 120 in) maps to +Y (120 in), +Y (20 ft = 240 in) maps to -X (-240 in)
+    floor_pf = next(e for e in out_doc.modelspace() if e.dxftype() == "POLYLINE" and e.dxf.layer == "FLOOR")
+    verts, tris = _extract_polyface(floor_pf)
+    xs = [v[0] for v in verts]
+    ys = [v[1] for v in verts]
+    assert abs(min(xs) - (-240.0)) < 1e-3 and abs(max(xs) - 0.0) < 1e-3
+    assert abs(min(ys) - 0.0) < 1e-3 and abs(max(ys) - 120.0) < 1e-3
+    # --flip-normals flipped the +Z floor normal to -Z
+    v0, v1, v2 = [np.array(verts[i]) for i in tris[0]]
+    nz = np.cross(v1 - v0, v2 - v0)[2]
+    assert nz < 0.0
+
+    # 2. Wall with a square interior cutout (holed face) merges into a single polyface with exact net area
+    hdoc = ezdxf.new("R2018")
+    hdoc.header["$INSUNITS"] = 2
+    hmsp = hdoc.modelspace()
+    # 10x10 wall on Z=0 with a 4x4 hole from (3,3) to (7,7) decomposed into 4 strips of triangles
+    strips = [
+        [(0, 0), (10, 0), (10, 3), (0, 3)],
+        [(0, 7), (10, 7), (10, 10), (0, 10)],
+        [(0, 3), (3, 3), (3, 7), (0, 7)],
+        [(7, 3), (10, 3), (10, 7), (7, 7)],
+    ]
+    for q in strips:
+        p0, p1, p2, p3 = [(x, y, 0.0) for x, y in q]
+        hmsp.add_3dface([p0, p1, p2, p2], dxfattribs={"layer": "WALLS"})
+        hmsp.add_3dface([p0, p2, p3, p3], dxfattribs={"layer": "WALLS"})
+    hole_in = tmp_path / "hole_in.dxf"
+    hole_out = tmp_path / "hole_out.dxf"
+    hdoc.saveas(str(hole_in))
+    assert merge_main([str(hole_in), str(hole_out), "--in-units", "ft"]) == 0
+    holed_doc = ezdxf.readfile(str(hole_out))
+    pfs = [e for e in holed_doc.modelspace() if e.dxftype() == "POLYLINE"]
+    assert len(pfs) == 1
+    hv, htris = _extract_polyface(pfs[0])
+    area_in2 = sum(
+        0.5 * float(np.linalg.norm(np.cross(np.array(hv[b]) - np.array(hv[a]), np.array(hv[c]) - np.array(hv[a]))))
+        for a, b, c in htris
+    )
+    # (10*10 - 4*4) ft^2 = 84 ft^2 = 12096 in^2
+    assert abs(area_in2 - 84.0 * 144.0) < 1e-2
+
+
+def test_skp_to_dxf_missing_sdk_and_mirrored_group_winding(tmp_path: Path, monkeypatch):
+    """Cover missing SketchUp SDK error and mirrored-group negative-determinant winding flip."""
+    import ctypes
+    import numpy as np
+    import skp_to_dxf
+
+    fake_skp = tmp_path / "venue.skp"
+    fake_skp.write_bytes(b"SKP")
+    out_dxf = tmp_path / "out.dxf"
+
+    # 1. Missing SDK returns clean exit code 1
+    monkeypatch.setattr(skp_to_dxf, "find_sketchup_api", lambda: None)
+    assert skp_to_dxf.main([str(fake_skp), str(out_dxf)]) == 1
+
+    # 2. Mocked SketchUp C API with a mirrored group (scale X = -1 -> det = -1) must flip winding
+    class _FakeLib:
+        def __init__(self):
+            for name in (
+                "SUInitialize", "SUTerminate", "SUModelCreateFromFile", "SUModelRelease",
+                "SUModelGetEntities", "SUEntitiesGetNumFaces", "SUEntitiesGetFaces",
+                "SUEntitiesGetNumGroups", "SUEntitiesGetGroups", "SUGroupGetEntities",
+                "SUGroupGetTransform", "SUEntitiesGetNumInstances", "SUEntitiesGetInstances",
+                "SUComponentInstanceGetDefinition", "SUComponentInstanceGetTransform",
+                "SUComponentDefinitionGetEntities", "SUMeshHelperCreate", "SUMeshHelperRelease",
+                "SUMeshHelperGetNumVertices", "SUMeshHelperGetNumTriangles",
+                "SUMeshHelperGetVertices", "SUMeshHelperGetVertexIndices",
+            ):
+                setattr(self, name, getattr(self, f"_fn_{name}", self._noop))
+
+        def _noop(self, *args):
+            return 0
+
+        def _fn_SUModelCreateFromFile(self, model_ptr, path_bytes):
+            model_ptr._obj.value = 100
+            return 0
+
+        def _fn_SUModelGetEntities(self, model, ents_ptr):
+            ents_ptr._obj.value = 200  # root entities
+            return 0
+
+        def _fn_SUEntitiesGetNumFaces(self, ents, count_ptr):
+            count_ptr._obj.value = 1 if ents.value == 300 else 0  # face inside mirrored group
+            return 0
+
+        def _fn_SUEntitiesGetFaces(self, ents, n, arr, got_ptr):
+            arr[0] = 400
+            got_ptr._obj.value = 1
+            return 0
+
+        def _fn_SUEntitiesGetNumGroups(self, ents, count_ptr):
+            count_ptr._obj.value = 1 if ents.value == 200 else 0
+            return 0
+
+        def _fn_SUEntitiesGetGroups(self, ents, n, arr, got_ptr):
+            arr[0] = 250
+            got_ptr._obj.value = 1
+            return 0
+
+        def _fn_SUGroupGetEntities(self, grp, ents_ptr):
+            ents_ptr._obj.value = 300
+            return 0
+
+        def _fn_SUGroupGetTransform(self, grp, tr_ptr):
+            # Mirror across X: diag(-1, 1, 1, 1) in column-major order
+            mat = [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            for i, v in enumerate(mat):
+                tr_ptr._obj.values[i] = v
+            return 0
+
+        def _fn_SUEntitiesGetNumInstances(self, ents, count_ptr):
+            count_ptr._obj.value = 0
+            return 0
+
+        def _fn_SUMeshHelperCreate(self, mesh_ptr, face):
+            mesh_ptr._obj.value = 500
+            return 0
+
+        def _fn_SUMeshHelperGetNumVertices(self, mesh, nv_ptr):
+            nv_ptr._obj.value = 3
+            return 0
+
+        def _fn_SUMeshHelperGetNumTriangles(self, mesh, nt_ptr):
+            nt_ptr._obj.value = 1
+            return 0
+
+        def _fn_SUMeshHelperGetVertices(self, mesh, nv, pts, got_ptr):
+            # CCW triangle in XY plane -> +Z normal before mirroring
+            coords = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0)]
+            for i, (x, y, z) in enumerate(coords):
+                pts[i].x, pts[i].y, pts[i].z = x, y, z
+            got_ptr._obj.value = 3
+            return 0
+
+        def _fn_SUMeshHelperGetVertexIndices(self, mesh, n, idx, got_ptr):
+            idx[0], idx[1], idx[2] = 0, 1, 2
+            got_ptr._obj.value = 3
+            return 0
+
+    fake_api = tmp_path / "SketchUpAPI.so"
+    fake_api.write_bytes(b"")
+    monkeypatch.setattr(skp_to_dxf, "find_sketchup_api", lambda: fake_api)
+    monkeypatch.setattr(skp_to_dxf, "_configure_su_prototypes", lambda lib: None)
+    monkeypatch.setattr(ctypes, "CDLL", lambda p: _FakeLib())
+
+    assert skp_to_dxf.main([str(fake_skp), str(out_dxf)]) == 0
+    doc = ezdxf.readfile(str(out_dxf))
+    faces = list(doc.modelspace().query("3DFACE"))
+    assert len(faces) == 1
+    p0 = np.array([faces[0].dxf.vtx0.x, faces[0].dxf.vtx0.y, faces[0].dxf.vtx0.z])
+    p1 = np.array([faces[0].dxf.vtx1.x, faces[0].dxf.vtx1.y, faces[0].dxf.vtx1.z])
+    p2 = np.array([faces[0].dxf.vtx2.x, faces[0].dxf.vtx2.y, faces[0].dxf.vtx2.z])
+    # Because winding was flipped for det < 0, the mirrored triangle preserves +Z normal instead of inverting to -Z
+    assert np.cross(p1 - p0, p2 - p0)[2] > 0.0
+
+
