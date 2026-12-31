@@ -415,3 +415,69 @@ def test_canonical_ease5_invariants_focus_ids_and_single_pass(tmp_path: Path, mo
     monkeypatch.setattr(export_model, "extract_model_faces", counting_extract)
     assert export_main([str(src), "--targets", "fulcrum,jbl,obj,dae", "--out-dir", str(tmp_path / "once")]) == 0
     assert calls["n"] == 1
+
+
+def test_collada_unique_ids_asset_timestamps_and_focus3_side_balcony_lanes(tmp_path: Path):
+    """Verify COLLADA XML validity (unique xs:ID, NCName, created/modified) and Focus 3 side-raked + lateral lanes."""
+    m = RoomModel(units="ft")
+    o = [(-30, -50), (30, -50), (30, 10), (-30, 10)]
+    m.floor(o, z=0.0, layer="0")  # numeric-leading AutoCAD layer name
+    m.ceiling(o, z=28.0, layer="CEILING")
+    m.walls_around(o, z_bottom=0.0, z_top=28.0, layer="WALLS")
+
+    # Side-facing balcony on house-right (x: 20 -> 30, y: -40 -> -10), raked upward from z=10 at x=20 to z=16 at x=30
+    def side_balc_z(x, y):
+        return 10.0 + ((x - 20.0) / 10.0) * 6.0
+
+    m.audience([(20, -40), (30, -40), (30, -10), (20, -10)], z=side_balc_z, layer="AUDIENCE SIDE")
+
+    # Two side-by-side main seating blocks + one stepped tier behind house-left block
+    m.audience([(-20, -25), (-4, -25), (-4, -10), (-20, -10)], z=0.0, layer="AUDIENCE MAIN")
+    m.audience([(-20, -40), (-4, -40), (-4, -25), (-20, -25)], z=2.0, layer="AUDIENCE MAIN")
+    m.audience([(4, -25), (20, -25), (20, -10), (4, -10)], z=0.0, layer="AUDIENCE MAIN")
+
+    src = tmp_path / "hall.dxf"
+    m.save_dxf(src)
+
+    # 1. COLLADA XML schema checks
+    dae_files, _ = export_for_target(src, "dae", out_dir=tmp_path / "dae_out")
+    root = ET.parse(str(dae_files[0])).getroot()
+    ns = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
+    assert root.findtext("c:asset/c:created", default="", namespaces=ns)
+    assert root.findtext("c:asset/c:modified", default="", namespaces=ns)
+    all_ids = [el.attrib["id"] for el in root.iter() if "id" in el.attrib]
+    assert len(all_ids) == len(set(all_ids)), f"Duplicate xs:ID attributes in DAE: {all_ids}"
+    for id_val in all_ids:
+        assert not id_val[0].isdigit(), f"Invalid XML NCName/xs:ID starting with digit: {id_val!r}"
+
+    # 2. Focus 3 --group-tiers: side-raked balcony + 2 lateral lanes (left 2 tiers merged, right block preserved!)
+    f3_dir = tmp_path / "f3_grouped"
+    files, _ = export_for_target(src, "ease-focus-3", out_dir=f3_dir, group_tiers=True)
+    csv_p = next(p for p in files if p.suffix == ".csv")
+    rows = list(csv.DictReader(csv_p.open(encoding="utf-8")))
+
+    side_rows = [r for r in rows if r["Layer"] == "AUDIENCE SIDE"]
+    assert len(side_rows) == 1
+    assert abs(float(side_rows[0]["Start Z (Floor)"]) - 10.0) < 0.05
+    assert abs(float(side_rows[0]["End Z (Floor)"]) - 16.0) < 0.05
+    assert float(side_rows[0]["Rake Angle (deg)"]) > 25.0
+    assert abs(float(side_rows[0]["Orientation (deg)"])) < 1.0  # facing -X => 0 deg
+
+    main_rows = [r for r in rows if r["Layer"] == "AUDIENCE MAIN"]
+    assert len(main_rows) == 2, f"Side-by-side blocks must remain 2 distinct zones, got {main_rows}"
+    statuses = sorted(r["Status"] for r in main_rows)
+    assert statuses == ["grouped_simplified", "ok"]
+
+    # 3. Focus 3 honors --exclude-audience and --audience-offset-ft
+    f3_no_aud = tmp_path / "f3_no_aud"
+    files_no_aud, _ = export_for_target(src, "underlay", out_dir=f3_no_aud, exclude_audience=True)
+    csv_no_aud = next(p for p in files_no_aud if p.suffix == ".csv")
+    assert list(csv.DictReader(csv_no_aud.open(encoding="utf-8"))) == []
+
+    f3_off = tmp_path / "f3_off"
+    files_off, _ = export_for_target(src, "underlay", out_dir=f3_off, audience_offset_ft=4.0)
+    csv_off = next(p for p in files_off if p.suffix == ".csv")
+    off_side = [r for r in csv.DictReader(csv_off.open(encoding="utf-8")) if r["Layer"] == "AUDIENCE SIDE"][0]
+    assert abs(float(off_side["Start Z (Floor)"]) - 14.0) < 0.05
+    assert abs(float(off_side["End Z (Floor)"]) - 20.0) < 0.05
+

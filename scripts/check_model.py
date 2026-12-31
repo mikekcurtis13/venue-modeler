@@ -216,29 +216,46 @@ def _extract_polyface(entity, *, strict: bool = False) -> Optional[ExtractedFace
                 continue
             triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
         elif len(abs_idx) == 4:
-            # Handle both convex and concave quads cleanly
-            q_pts = [verts[i] for i in abs_idx]
+            # Deduplicate repeated vertices (e.g., [1, 2, 3, 3] triangular polyface records)
+            dedup: List[int] = []
+            for idx_v in abs_idx:
+                if not dedup or dedup[-1] != idx_v:
+                    dedup.append(idx_v)
+            if len(dedup) > 1 and dedup[0] == dedup[-1]:
+                dedup.pop()
+            if len(dedup) < 3 or len(set(dedup)) < 3:
+                if strict:
+                    raise ValueError(
+                        f"Polyface on layer '{layer}' face record #{rec_idx} is degenerate (repeated vertex)."
+                    )
+                continue
+            if len(dedup) == 3:
+                triangles.append((dedup[0], dedup[1], dedup[2]))
+                continue
+
+            # Handle both strictly convex and concave/collinear quads cleanly
+            q_pts = [verts[i] for i in dedup]
             try:
                 qn = _newell_normal(q_pts)
                 u, v = _plane_basis(qn)
                 q_orig = np.asarray(q_pts, dtype=float).mean(axis=0)
                 q_2d = [(float((np.array(p) - q_orig) @ u), float((np.array(p) - q_orig) @ v)) for p in q_pts]
                 if _is_convex_ccw_2d(q_2d):
-                    triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
-                    triangles.append((abs_idx[0], abs_idx[2], abs_idx[3]))
+                    triangles.append((dedup[0], dedup[1], dedup[2]))
+                    triangles.append((dedup[0], dedup[2], dedup[3]))
                 else:
                     if _signed_area_2d(q_2d) < 0:
                         q_2d.reverse()
-                        abs_idx.reverse()
+                        dedup.reverse()
                     for t0, t1, t2 in triangulate_polygon_2d(q_2d):
-                        triangles.append((abs_idx[t0], abs_idx[t1], abs_idx[t2]))
+                        triangles.append((dedup[t0], dedup[t1], dedup[t2]))
             except Exception as exc:
                 if strict:
                     raise ValueError(
                         f"Polyface on layer '{layer}' quad record #{rec_idx} could not be triangulated: {exc}"
                     ) from exc
-                triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
-                triangles.append((abs_idx[0], abs_idx[2], abs_idx[3]))
+                triangles.append((dedup[0], dedup[1], dedup[2]))
+                triangles.append((dedup[0], dedup[2], dedup[3]))
 
     if not triangles:
         if strict:
@@ -560,7 +577,10 @@ def _compute_measured_dims_ft(
         ceiling_max = float(c_pts[:, 2].max())
 
     house_depth: Optional[float] = float(-y_min) if y_min < 0 else None
-    height = ceiling_max if ceiling_max is not None else float(z_max - z_min)
+    if ceiling_max is not None:
+        height = float(ceiling_max - (floor_min if floor_min is not None else 0.0))
+    else:
+        height = float(z_max - z_min)
 
     return {
         "width": float(x_max - x_min),
