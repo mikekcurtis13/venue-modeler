@@ -19,6 +19,7 @@ import ctypes
 import glob
 import os
 import platform
+import shlex
 import sys
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -381,14 +382,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "cm": 0.3937007874015748,
                 "mm": 0.03937007874015748,
             }[args.obj_units]
+            q_out = shlex.quote(str(out))
+            next_cmd = (
+                f"venue-modeler merge {q_out} clean_room.dwg"
+                if __package__
+                else f"python {shlex.quote(str(Path(__file__).resolve().with_name('merge_coplanar.py')))} {q_out} clean_room.dwg"
+            )
             n = convert_obj_to_dxf(src, out, scale_to_in=scale)
             print(f"Converted {n} triangles from {src.name} -> {out}")
-            print(f"Next step: python scripts/merge_coplanar.py {out} clean_room.dwg")
+            print(f"Next step: {next_cmd}")
             return 0
         if ext == ".skp":
+            q_out = shlex.quote(str(out))
+            next_cmd = (
+                f"venue-modeler merge {q_out} clean_room.dwg"
+                if __package__
+                else f"python {shlex.quote(str(Path(__file__).resolve().with_name('merge_coplanar.py')))} {q_out} clean_room.dwg"
+            )
             n = convert_skp_via_api(src, out)
             print(f"Converted {n} triangles from {src.name} -> {out}")
-            print(f"Next step: python scripts/merge_coplanar.py {out} clean_room.dwg")
+            print(f"Next step: {next_cmd}")
             return 0
     except (RuntimeError, FileNotFoundError, ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
