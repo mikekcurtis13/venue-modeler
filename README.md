@@ -11,7 +11,7 @@ An open-source **Agent Skill** and Python toolkit for turning architectural draw
 
 [![Interactive 3D Viewer Preview — Click to launch live WebGL demo](https://mikekcurtis13.github.io/venue-modeler/preview.png)](https://mikekcurtis13.github.io/venue-modeler/)
 
-> **[Launch the Live Interactive 3D Viewer →](https://mikekcurtis13.github.io/venue-modeler/)** *(auto-built from [`examples/build_example_room.py`](examples/build_example_room.py) — orbit & camera presets, layer toggles, X-ray opacity, inward normal arrows, click-to-measure tape tool in `ft-in`/`m`, and QA Sanity Receipt, zero external CDN dependencies).*
+> **[Launch the Live Interactive 3D Viewer →](https://mikekcurtis13.github.io/venue-modeler/)** *(auto-built from [`examples/demo_auditorium.dxf`](examples/demo_auditorium.dxf), a 104' × 125' tiered auditorium with stage, FOH booth, acoustic wall panels, and sloped seating — orbit & camera presets, layer toggles, X-ray opacity, inward normal arrows, click-to-measure tape tool in `ft-in`/`m`, and QA Sanity Receipt, zero external CDN dependencies).*
 
 ## Quick Install (Paste into Your AI Agent)
 
