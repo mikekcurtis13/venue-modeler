@@ -481,3 +481,45 @@ def test_collada_unique_ids_asset_timestamps_and_focus3_side_balcony_lanes(tmp_p
     assert abs(float(off_side["Start Z (Floor)"]) - 14.0) < 0.05
     assert abs(float(off_side["End Z (Floor)"]) - 20.0) < 0.05
 
+
+def test_focus3_rotation_invariance_and_tier_gap_splitting(tmp_path: Path):
+    """Focus 3 rotation must preserve width/depth and rotate orientation; group-tiers must split across aisles."""
+    m = RoomModel(units="ft")
+    o = [(-30, -60), (30, -60), (30, 10), (-30, 10)]
+    m.floor(o, z=0.0)
+    m.ceiling(o, z=25.0)
+    m.walls_around(o, z_bottom=0.0, z_top=25.0)
+    # Flat 20 x 40 ft rectangle facing +Y (-90 deg in Focus 3)
+    m.audience([(-10, -50), (10, -50), (10, -10), (-10, -10)], z=0.0, layer="AUDIENCE MAIN")
+    src = tmp_path / "rot_room.dxf"
+    m.save_dxf(src)
+
+    for rot, exp_ori in ((0.0, -90.0), (90.0, 0.0), (180.0, 90.0), (37.0, -53.0)):
+        files, _ = export_for_target(
+            src, "ease-focus-3", out_dir=tmp_path / f"rot_{int(rot)}", rotate_z_deg=rot
+        )
+        csv_p = next(p for p in files if p.suffix == ".csv")
+        rows = list(csv.DictReader(csv_p.open(encoding="utf-8")))
+        assert len(rows) == 1
+        r = rows[0]
+        assert abs(float(r["Front Width"]) - 20.0) < 0.05
+        assert abs(float(r["Plan Depth"]) - 40.0) < 0.05
+        assert abs(float(r["Orientation (deg)"]) - exp_ori) < 0.5
+
+    # Two same-width seating blocks separated by a 20 ft aisle must stay 2 zones in both ft and m
+    mg = RoomModel(units="ft")
+    mg.floor(o, z=0.0)
+    mg.ceiling(o, z=25.0)
+    mg.walls_around(o, z_bottom=0.0, z_top=25.0)
+    mg.audience([(-10, -20), (10, -20), (10, -10), (-10, -10)], z=0.0, layer="AUDIENCE MAIN")
+    mg.audience([(-10, -50), (10, -50), (10, -40), (-10, -40)], z=0.0, layer="AUDIENCE MAIN")
+    gsrc = tmp_path / "gap_room.dxf"
+    mg.save_dxf(gsrc)
+    for unit in ("ft", "m"):
+        files, _ = export_for_target(
+            gsrc, "ease-focus-3", out_dir=tmp_path / f"gap_{unit}", units=unit, group_tiers=True
+        )
+        csv_p = next(p for p in files if p.suffix == ".csv")
+        rows = list(csv.DictReader(csv_p.open(encoding="utf-8")))
+        assert len(rows) == 2, f"Expected 2 zones split across 20 ft aisle ({unit}), got {rows}"
+

@@ -625,10 +625,6 @@ def _normalize_expected_dims(expected_dims: Dict[str, Any]) -> Dict[str, float]:
             raise ValueError(
                 f"Conflicting expected dimension aliases '{seen_sources[canon]}' and '{key}'."
             )
-        if key == "height" and "ceiling_max" in seen_sources:
-            raise ValueError("Conflicting expected dimension keys 'height' and 'ceiling_max'.")
-        if key == "ceiling_max" and "height" in seen_sources:
-            raise ValueError("Conflicting expected dimension keys 'height' and 'ceiling_max'.")
         seen_sources[canon] = key
         normalized[key] = val
 
@@ -974,10 +970,13 @@ def check_model(
         resting_contact_edges = 0
         non_manifold_edges = 0
         flipped_edges = 0
+        adj: Dict[int, set] = defaultdict(set)
+        open_or_resting_faces: set = set()
 
         for key, uses in edge_map.items():
             if len(uses) == 1:
                 f_idx, _, _, p0, p1 = uses[0]
+                open_or_resting_faces.add(f_idx)
                 rests = False
                 for other_idx, fc in enumerate(face_caches):
                     if other_idx == f_idx or fc is None:
@@ -1001,6 +1000,8 @@ def check_model(
                         )
             elif len(uses) == 2:
                 (f0, va0, vb0, p0, p1), (f1, va1, vb1, _, _) = uses
+                adj[f0].add(f1)
+                adj[f1].add(f0)
                 if va0 == va1 and vb0 == vb1:
                     flipped_edges += 1
                     defects["flipped_edges"].append(
@@ -1041,21 +1042,57 @@ def check_model(
             )
 
         # Enclosed volume (inward normals => -sum(v0 . (v1 x v2)) / 6)
-        raw_vol_in3 = 0.0
-        for f in structural:
-            arr = np.asarray(f.vertices, dtype=float)
-            for i0, i1, i2 in f.triangles:
-                raw_vol_in3 += float(np.dot(arr[i0], np.cross(arr[i1], arr[i2]))) / 6.0
+        # Shift vertices relative to structural bbox center so approximate volume
+        # remains translation-invariant even when interior resting objects exist.
+        ref_in = np.zeros(3, dtype=float)
+        if structural:
+            all_struct_pts = np.vstack([np.asarray(f.vertices, dtype=float) for f in structural])
+            ref_in = 0.5 * (all_struct_pts.min(axis=0) + all_struct_pts.max(axis=0))
 
-        enclosed_vol_ft3 = -raw_vol_in3 / (12.0 ** 3)
+        face_signed_vol_in3: List[float] = []
+        for f in structural:
+            arr = np.asarray(f.vertices, dtype=float) - ref_in
+            fvol = 0.0
+            for i0, i1, i2 in f.triangles:
+                fvol += float(np.dot(arr[i0], np.cross(arr[i1], arr[i2]))) / 6.0
+            face_signed_vol_in3.append(fvol)
+
+        enclosed_vol_ft3 = -sum(face_signed_vol_in3) / (12.0 ** 3)
         inverted_shell = False
 
         if structural and not outdoor and flipped_edges == 0 and open_edges == 0 and non_manifold_edges == 0:
-            if enclosed_vol_ft3 < 0:
+            visited: set = set()
+            closed_comp_vols_ft3: List[float] = []
+            for start in range(len(structural)):
+                if start in visited:
+                    continue
+                stack = [start]
+                comp: List[int] = []
+                visited.add(start)
+                has_open = False
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    if cur in open_or_resting_faces:
+                        has_open = True
+                    for nxt in adj.get(cur, ()):
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            stack.append(nxt)
+                if not has_open:
+                    comp_vol_ft3 = -sum(face_signed_vol_in3[i] for i in comp) / (12.0 ** 3)
+                    closed_comp_vols_ft3.append(comp_vol_ft3)
+
+            if closed_comp_vols_ft3:
+                shell_vol_ft3 = max(closed_comp_vols_ft3, key=abs)
+            else:
+                shell_vol_ft3 = enclosed_vol_ft3
+
+            if shell_vol_ft3 < 0:
                 inverted_shell = True
                 errors.append(
                     "All shell normals point OUTWARD instead of INTO the room "
-                    f"(signed volume {enclosed_vol_ft3:,.0f} ft^3)."
+                    f"(signed volume {shell_vol_ft3:,.0f} ft^3)."
                 )
 
         if outdoor:
@@ -1707,6 +1744,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not baseline_path.is_file():
             parser.error(f"--diff baseline file not found: {baseline_path}")
 
+    if args.html is not None and not args.html.strip():
+        parser.error("--html requires a non-empty file path.")
+
     if not math.isfinite(args.expect_tol) or args.expect_tol < 0.0:
         parser.error(f"--expect-tol must be a finite non-negative number (got {args.expect_tol!r}).")
 
@@ -1726,7 +1766,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 canon = _EXPECT_CANONICAL_KEYS[k]
                 for existing_k in list(expected_dims.keys()):
                     existing_canon = _EXPECT_CANONICAL_KEYS[existing_k]
-                    if existing_canon == canon or {existing_k, k} == {"height", "ceiling_max"}:
+                    if existing_canon == canon:
                         del expected_dims[existing_k]
                 expected_dims[k] = v
     except (ValueError, json.JSONDecodeError) as exc:
