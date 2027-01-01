@@ -46,7 +46,7 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 | **Normals** | Point **into the room** (inward). |
 | **Closure** | Indoor rooms are **fully closed** (required by EASE for RT and room statistics). Outdoor venues are left open (validate with `--outdoor`). |
 | **Layers** | Named by surface role (`FLOOR`, `WALLS`, `CEILING`, `STAGE`, `BALCONY`, `GLASS`, `ACOUSTIC PANEL`, `OPENING`, `FOH`, `SOFFIT`, `AUDIENCE …`) so EASE can assign acoustic materials per layer. |
-| **Audience** | Separate faces on `AUDIENCE` (or `AUDIENCE BALCONY`, etc.) **at floor level** — EASE adds listener ear height automatically. |
+| **Audience** | Separate faces on `AUDIENCE` (or `AUDIENCE BALCONY`, etc.) **at floor level** — EASE adds listener ear height automatically. For stadiums, ballparks, arenas, and gyms, also include an `AUDIENCE FIELD` or `AUDIENCE COURT` face at `Z = 0` so on-field/on-court energy and spill can be evaluated in EASE 5 and EASE Focus 3. |
 | **Detail** | Include: room shell, stage, floor rake, balconies, soffits, large glass/window expanses, acoustic panel zones, FOH desk/booth. Omit: doors, small windows, columns, stairs, furniture, ceiling coffers, trim. |
 
 ---
@@ -66,7 +66,7 @@ venue-modeler setup --show --json
 # Or without package install: python <skill_dir>/scripts/setup_config.py --show --json
 ```
 
-If `"configured": false`, ask **once** for their **preferred units (`ft` or `m`)** and **default export targets** (e.g., `ease5`, `fulcrum`, `jbl`, `mapp3d`, `universal`, `underlay`), then persist them:
+If `"configured": false`, ask **once** for their **preferred units (`ft` or `m`)** and **default export targets** (e.g., `ease5`, `ease-focus-3`, `fc3`, `fulcrum`, `jbl`, `mapp3d`, `universal`, `underlay`), then persist them:
 
 ```bash
 venue-modeler setup --units <ft|m> --targets ease5,fulcrum,jbl
@@ -227,7 +227,8 @@ venue-modeler export "EASE_Model/Venue_R1.dxf" \
 | `obj` | Quad-preserving Z-up `.obj` + `.mtl`, ft/m | **SketchUp Pro** *(plugin bridge to d&b ArrayCalc `.dbacv`, Danley Direct, Soundvision SU4SV)*, **CODA**, general 3D CAD |
 | `dae` (`collada`) | Quad-preserving COLLADA 1.4.1 `.dae` (plain XML), ft/m | **SketchUp Free & Pro**, **CODA System Optimiser**, **EV Preview**, **Fohhn Designer** |
 | `universal` (`sketchup`) | Bundle: `dxf-3dface` + `.obj`/`.mtl` + `.dae`, ft/m | Universal 3D & SketchUp bridge |
-| `underlay` (`worksheet`, `ease-focus-3`, `focus3`) | Manual-entry `.csv` + `.md` + calibrated zero-margin `.png` | **AFMG EASE Focus 3** *(Zones/Areas — distinct from EASE 5)*, **RCF RDShape** *(scaled 2D basemap)* |
+| `underlay` (`worksheet`) | Manual-entry `.csv` + `.md` + interactive offline `.html` worksheet + calibrated zero-margin `.png` (`0° Z` default) | **RCF RDShape** *(scaled 2D basemap)*, manual **EASE Focus 3** reference |
+| `fc3` (`ease-focus-fc3`) | Native `.fc3` project (`+90° Z` default → audience `+X` East / `Orientation = 0°`, meters internal, calibrated plan PNG embedded) | **AFMG EASE Focus 3** *(verified — Rectangle/Trapezoid/Right Trapezoid with automatic odd-polygon decomposition)* |
 
 *(Note: `dxf-polyface` remains available as an optional R2018 triangulated `POLYLINE` polyface export in ft/m, avoiding 4-vertex polyface records because Fulcrum One drops their 4th vertex.)*
 
@@ -235,6 +236,7 @@ venue-modeler export "EASE_Model/Venue_R1.dxf" \
 
 | Preset | Maps To | Defaults | Status |
 |---|---|---|---|
+| `ease-focus-3` (`focus3`) | `fc3` + `underlay` | ft, `+90° Z` | **Verified** in live EASE Focus 3 import |
 | `fulcrum` (`fulcrum-one`) | `dxf-3dface` | ft, `+90° Z` | **Verified** in live Fulcrum One import |
 | `jbl` (`venue-synthesis`) | `dxf-3dface` | ft, `180° Z` | **Verified** in live Venue Synthesis import |
 | `mapp3d` (`mapp`) | `dxf-3dface` (drawing reference only) | ft, `+90° Z` | **Verified** in live MAPP 3D import |

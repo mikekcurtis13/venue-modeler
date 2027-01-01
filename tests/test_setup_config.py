@@ -53,11 +53,16 @@ def test_global_save_load_alias_normalization_and_partial_preserve(tmp_path: Pat
     assert cfg2["units"] == "ft"
     assert cfg2["default_targets"] == ["fulcrum", "jbl", "universal"]
 
-    # Partial update preserves units
+    # Partial update preserves units and keeps distinct ease-focus-3 preset
     save_config(default_targets=["mapp", "focus3"])
     cfg3 = load_config(start_dir=tmp_path)
     assert cfg3["units"] == "ft"
-    assert cfg3["default_targets"] == ["mapp3d", "underlay"]
+    assert cfg3["default_targets"] == ["mapp3d", "ease-focus-3"]
+
+    # Standalone fc3 target is accepted and normalized
+    save_config(default_targets=["ease-focus-fc3"])
+    cfg4 = load_config(start_dir=tmp_path)
+    assert cfg4["default_targets"] == ["fc3"]
 
 
 def test_project_config_override_in_ancestor_directory(tmp_path: Path):

@@ -102,6 +102,7 @@ Client SketchUp or Revit 3D exports usually arrive as hundreds or thousands of `
 
 - Civil DWGs are typically in **US Survey Feet** or **Meters** at State Plane coordinates (millions of feet from `(0, 0)`). Always shift the origin to **midfield / center court / downstage center** (`X = 0, Y = 0, Z = 0` at field or stage datum) before modeling — EASE loses floating-point precision at State Plane coordinates.
 - Extract bowl tier contours (front rail, back wall, aisle breaks) and canopy/press-box overhangs.
+- Include an `AUDIENCE FIELD` (or `AUDIENCE COURT`) face at `Z = 0` alongside bleacher/bowl `AUDIENCE` faces so designers can inspect on-field energy and spill in EASE 5 and EASE Focus 3.
 - Leave the sky/perimeter open and validate with:
   ```bash
   python scripts/check_model.py "EASE_Model/Stadium_R1.dxf" --outdoor

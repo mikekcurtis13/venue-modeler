@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import math
 import re
 import sys
@@ -55,6 +56,8 @@ import numpy as np
 
 if __package__:
     from .check_model import ExtractedFace, extract_model_faces, layer_color
+    from .fc3_writer import write_fc3
+    from .focus3_worksheet_html import write_focus3_worksheet_html
     from .setup_config import load_config
     from .ease_cad import (
         ODANotFoundError,
@@ -67,6 +70,8 @@ if __package__:
     )
 else:
     from check_model import ExtractedFace, extract_model_faces, layer_color
+    from fc3_writer import write_fc3
+    from focus3_worksheet_html import write_focus3_worksheet_html
     from setup_config import load_config
     from ease_cad import (
         ODANotFoundError,
@@ -218,7 +223,7 @@ TARGETS: Dict[str, TargetSpec] = {
     ),
     "underlay": TargetSpec(
         canonical="underlay",
-        aliases=("worksheet", "ease-focus-3", "focus3"),
+        aliases=("worksheet",),
         default_units="ft",
         default_rotate_z_deg=0.0,
         dxf_version="",
@@ -227,9 +232,40 @@ TARGETS: Dict[str, TargetSpec] = {
         simplify_quads=False,
         status="manual-worksheet",
         import_note=(
-            "Manual-entry CSV + Markdown worksheet + calibrated zero-margin top-view PNG "
-            "(AFMG EASE Focus 3 Audience Zones/Areas; also doubles as a scaled 2D basemap "
-            "for RCF RDShape, which has no 3D CAD venue import)."
+            "Manual-entry CSV + Markdown + self-contained interactive HTML worksheet + calibrated "
+            "zero-margin top-view PNG (0 deg Z default; AFMG EASE Focus 3 manual entry or scaled "
+            "2D basemap for RCF RDShape)."
+        ),
+    ),
+    "ease-focus-3": TargetSpec(
+        canonical="ease-focus-3",
+        aliases=("focus3",),
+        default_units="ft",
+        default_rotate_z_deg=90.0,
+        dxf_version="",
+        formats=("underlay", "fc3"),
+        dxf_entity="",
+        simplify_quads=False,
+        status="verified",
+        import_note=(
+            "AFMG EASE Focus 3 bundle: native .fc3 project + CSV + Markdown + interactive HTML "
+            "worksheet + calibrated PNG (+90 deg Z default -> audience right/+X East, Orientation = 0 deg)."
+        ),
+    ),
+    "fc3": TargetSpec(
+        canonical="fc3",
+        aliases=("ease-focus-fc3",),
+        default_units="ft",
+        default_rotate_z_deg=90.0,
+        dxf_version="",
+        formats=("fc3",),
+        dxf_entity="",
+        simplify_quads=False,
+        status="verified",
+        import_note=(
+            "AFMG EASE Focus 3 native .fc3 project (+90 deg Z default so stage is left/-X, "
+            "audience extends right/+X East, Orientation = 0 deg; Rectangle/Trapezoid/Right "
+            "Trapezoid zones in internal meters with embedded calibrated plan PNG)."
         ),
     ),
     # --- Convenience Platform Presets ---
@@ -384,8 +420,19 @@ def _format_import_note(
         )
     if spec.canonical == "underlay":
         return (
-            f"Manual-entry CSV + Markdown worksheet + calibrated zero-margin top-view PNG ({unit_label}, {rot_label}; "
-            "AFMG EASE Focus 3 Audience Zones/Areas; also doubles as a scaled 2D basemap for RCF RDShape)."
+            f"Manual-entry CSV + Markdown + interactive HTML worksheet + calibrated zero-margin top-view PNG ({unit_label}, {rot_label}; "
+            "AFMG EASE Focus 3 manual entry; also doubles as a scaled 2D basemap for RCF RDShape)."
+        )
+    if spec.canonical == "ease-focus-3":
+        return (
+            f"AFMG EASE Focus 3 bundle: native .fc3 project + CSV + Markdown + interactive HTML worksheet + calibrated PNG ({unit_label}, {rot_label}; "
+            "default +90 deg Z aims audience right/+X East with Orientation = 0 deg)."
+        )
+    if spec.canonical == "fc3":
+        return (
+            f"Native AFMG EASE Focus 3 .fc3 project (internal meters, {rot_label} from canonical model; "
+            "default +90 deg Z aims audience right/+X East with Orientation = 0 deg). "
+            "Includes Rectangle, Trapezoid, and Right Trapezoid zones with embedded calibrated PNG."
         )
     return spec.import_note
 
@@ -1194,7 +1241,8 @@ def _classify_quad_for_focus3(
     back_w = float(np.linalg.norm(back_vec))
     front_u = front_vec / max(front_w, 1e-9)
 
-    if abs(float(np.dot(front_u, facing_u))) > 0.03:
+    lateral_shift = abs(float(np.dot(front_u, axis_2d)))
+    if lateral_shift > tol_len or abs(float(np.dot(front_u, facing_u))) > 0.005:
         return None
 
     shape = "Rectangle" if abs(front_w - back_w) <= tol_len else "Trapezoid"
@@ -1224,6 +1272,275 @@ def _classify_quad_for_focus3(
     }
 
 
+def _collect_shapely_polygons(geom: Any) -> List[Any]:
+    from shapely.geometry import Polygon as ShpPolygon
+
+    if geom.is_empty:
+        return []
+    if isinstance(geom, ShpPolygon):
+        return [geom] if geom.area > 1e-8 else []
+    out: List[Any] = []
+    if hasattr(geom, "geoms"):
+        for g in geom.geoms:
+            out.extend(_collect_shapely_polygons(g))
+    return out
+
+
+def _slice_l_interval(strip: Any, d_val: float, l_min: float, l_max: float, tol_len: float) -> Optional[Tuple[float, float]]:
+    """Return lateral interval ``(l0, l1)`` of a strip polygon at depth ``d_val``."""
+    from shapely.geometry import LineString
+
+    ls: List[float] = []
+    # Include all strip vertices within tol_len of d_val so 1e-12 float tilt on
+    # a level front/back edge never collapses the slice to a single corner point.
+    coords = list(strip.exterior.coords)[:-1]
+    d_tol = max(tol_len, 1e-3)
+    for dv, lv in coords:
+        if abs(float(dv) - d_val) <= d_tol:
+            ls.append(float(lv))
+
+    line = LineString([(d_val, l_min - 1.0), (d_val, l_max + 1.0)])
+    inter = strip.intersection(line)
+    if not inter.is_empty:
+        stack = [inter]
+        while stack:
+            g = stack.pop()
+            if hasattr(g, "geoms"):
+                stack.extend(list(g.geoms))
+            elif hasattr(g, "coords"):
+                for _, lv in g.coords:
+                    ls.append(float(lv))
+    if ls:
+        return (min(ls), max(ls))
+    return None
+
+
+def _decompose_polygon_for_focus3(
+    pts_scaled: List[Tuple[float, float, float]],
+    *,
+    tol_len: float,
+    units: str,
+    layer: str,
+) -> List[Dict[str, Any]]:
+    """Decompose an arbitrary planar audience polygon into native Focus 3 zones.
+
+    Uses a sweep-line partition along the polygon's depth axis (uphill slope
+    direction if raked, canonical ``-Y`` if flat) and emits non-overlapping
+    ``Rectangle``, ``Trapezoid``, and ``Right Trapezoid`` pieces covering 100%
+    of the polygon area.
+    """
+    from shapely.geometry import Polygon as ShpPolygon, box as shp_box
+
+    if len(pts_scaled) < 3:
+        return []
+
+    arr = np.asarray(pts_scaled, dtype=float)
+    z_min, z_max = float(arr[:, 2].min()), float(arr[:, 2].max())
+
+    # Fit plane z = a*x + b*y + c via least squares
+    A = np.column_stack([arr[:, 0], arr[:, 1], np.ones(len(arr))])
+    coef, _, _, _ = np.linalg.lstsq(A, arr[:, 2], rcond=None)
+    pa, pb, pc = float(coef[0]), float(coef[1]), float(coef[2])
+    grad_norm = math.hypot(pa, pb)
+
+    if (z_max - z_min) > tol_len and grad_norm > 1e-6:
+        d_hat = (pa / grad_norm, pb / grad_norm)
+    else:
+        d_hat = (0.0, -1.0)
+    l_hat = (-d_hat[1], d_hat[0])  # +90 deg CCW from depth_dir
+    facing_vec = (-d_hat[0], -d_hat[1])
+    ori_deg = _focus3_orientation_deg(facing_vec[0], facing_vec[1])
+    min_edge = 0.05 / UNIT_METER_FACTOR[units]  # 0.05 m in active units
+
+    def _to_xy(d_v: float, l_v: float) -> Tuple[float, float]:
+        return (d_v * d_hat[0] + l_v * l_hat[0], d_v * d_hat[1] + l_v * l_hat[1])
+
+    def _z_at(x: float, y: float) -> float:
+        return pa * x + pb * y + pc
+
+    dl_pts = [
+        (float(p[0] * d_hat[0] + p[1] * d_hat[1]), float(p[0] * l_hat[0] + p[1] * l_hat[1]))
+        for p in pts_scaled
+    ]
+    poly = ShpPolygon(dl_pts)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if poly.is_empty or poly.area <= tol_len * tol_len:
+        return []
+
+    l_min_all = float(poly.bounds[1])
+    l_max_all = float(poly.bounds[3])
+
+    raw_ds = sorted(d for d, _ in dl_pts)
+    d_breaks: List[float] = []
+    for d in raw_ds:
+        if not d_breaks or (d - d_breaks[-1]) > tol_len:
+            d_breaks.append(d)
+    if len(d_breaks) < 2:
+        return []
+
+    raw_pieces: List[Dict[str, Any]] = []
+    piece_polys_dl: List[Any] = []
+    incomplete = False
+
+    def _emit_piece(
+        lf0: float,
+        lf1: float,
+        lb0: float,
+        lb1: float,
+        d0: float,
+        d1: float,
+        shape: str,
+        ral: Optional[int] = None,
+    ) -> None:
+        depth = d1 - d0
+        fw = max(lf1 - lf0, 0.0)
+        bw = max(lb1 - lb0, 0.0)
+        if depth <= tol_len or max(fw, bw) <= tol_len:
+            return
+        fx_c, fy_c = _to_xy(d0, 0.5 * (lf0 + lf1))
+        bx_c, by_c = _to_xy(d1, 0.5 * (lb0 + lb1))
+        start_z = _z_at(fx_c, fy_c)
+        end_z = _z_at(bx_c, by_c)
+        rise = end_z - start_z
+        d_mid = 0.5 * (d0 + d1)
+        if shape == "Right Trapezoid" and ral == 1:
+            ax, ay = _to_xy(d_mid, lf0)
+        elif shape == "Right Trapezoid" and ral == 0:
+            ax, ay = _to_xy(d_mid, lf1)
+        else:
+            ax, ay = _to_xy(d_mid, 0.25 * (lf0 + lf1 + lb0 + lb1))
+
+        corners_dl = [(d0, lf0), (d0, lf1), (d1, lb1), (d1, lb0)]
+        p_dl = ShpPolygon(corners_dl)
+        if not p_dl.is_valid:
+            p_dl = p_dl.buffer(0)
+        if not p_dl.is_empty:
+            piece_polys_dl.append(p_dl)
+        poly_pts_canon: List[List[float]] = []
+        for dv, lv in corners_dl:
+            cx, cy = _to_xy(dv, lv)
+            poly_pts_canon.append([cx, cy, _z_at(cx, cy)])
+
+        raw_pieces.append({
+            "shape": shape,
+            "status": "decomposed",
+            "orientation_deg": ori_deg,
+            "front_center_x": fx_c,
+            "front_center_y": fy_c,
+            "anchor_x": ax,
+            "anchor_y": ay,
+            "right_angle_left": ral,
+            "front_width": fw,
+            "back_width": bw,
+            "start_d": 0.0,
+            "end_d": depth,
+            "plan_depth": depth,
+            "slope_length": math.hypot(depth, rise),
+            "start_z": start_z,
+            "end_z": end_z,
+            "rake_deg": math.degrees(math.atan2(rise, depth)),
+            "facing_vec": facing_vec,
+            "poly_pts_canon": poly_pts_canon,
+        })
+
+    def _emit_strip_trapezoid(
+        lf0: float,
+        lf1: float,
+        lb0: float,
+        lb1: float,
+        d0: float,
+        d1: float,
+        rec_depth: int = 0,
+    ) -> None:
+        nonlocal incomplete
+        fw = lf1 - lf0
+        bw = lb1 - lb0
+        if (d1 - d0) <= tol_len or max(fw, bw) <= tol_len:
+            return
+        if abs(lf0 - lb0) <= tol_len and abs(lf1 - lb1) <= tol_len:
+            _emit_piece(lf0, lf1, lb0, lb1, d0, d1, "Rectangle", ral=None)
+            return
+        if abs(0.5 * (lf0 + lf1) - 0.5 * (lb0 + lb1)) <= tol_len and fw >= min_edge and bw >= min_edge:
+            _emit_piece(lf0, lf1, lb0, lb1, d0, d1, "Trapezoid", ral=None)
+            return
+        if abs(lf0 - lb0) <= tol_len:
+            _emit_piece(lf0, lf1, lf0, lb1, d0, d1, "Right Trapezoid", ral=1)
+            return
+        if abs(lf1 - lb1) <= tol_len:
+            _emit_piece(lf0, lf1, lb0, lf1, d0, d1, "Right Trapezoid", ral=0)
+            return
+
+        ov0 = max(lf0, lb0)
+        ov1 = min(lf1, lb1)
+        if ov0 <= ov1 + 1e-6:
+            l_mid = 0.5 * (ov0 + ov1)
+            if max(l_mid - lf0, l_mid - lb0) > tol_len:
+                _emit_piece(lf0, l_mid, lb0, l_mid, d0, d1, "Right Trapezoid", ral=0)
+            if max(lf1 - l_mid, lb1 - l_mid) > tol_len:
+                _emit_piece(l_mid, lf1, l_mid, lb1, d0, d1, "Right Trapezoid", ral=1)
+            return
+
+        # Non-overlapping slanted parallelogram: subdivide depth so halves overlap
+        if rec_depth >= 2:
+            incomplete = True
+            return
+        k = max(2, math.ceil((ov0 - ov1) / max(fw, bw, tol_len)) + 1)
+        k = min(k, 8)
+        for j in range(k):
+            t0 = j / float(k)
+            t1 = (j + 1) / float(k)
+            _emit_strip_trapezoid(
+                lf0 + (lb0 - lf0) * t0,
+                lf1 + (lb1 - lf1) * t0,
+                lf0 + (lb0 - lf0) * t1,
+                lf1 + (lb1 - lf1) * t1,
+                d0 + (d1 - d0) * t0,
+                d0 + (d1 - d0) * t1,
+                rec_depth=rec_depth + 1,
+            )
+
+    for i in range(len(d_breaks) - 1):
+        d0, d1 = d_breaks[i], d_breaks[i + 1]
+        if (d1 - d0) <= tol_len:
+            continue
+        slab = poly.intersection(shp_box(d0, l_min_all - 1.0, d1, l_max_all + 1.0))
+        strips = _collect_shapely_polygons(slab)
+        strips.sort(key=lambda s: s.centroid.y)
+        for strip in strips:
+            if strip.area <= tol_len * tol_len:
+                continue
+            iv_f = _slice_l_interval(strip, d0, l_min_all, l_max_all, tol_len)
+            iv_b = _slice_l_interval(strip, d1, l_min_all, l_max_all, tol_len)
+            if iv_f is None or iv_b is None:
+                incomplete = True
+                continue
+            _emit_strip_trapezoid(iv_f[0], iv_f[1], iv_b[0], iv_b[1], d0, d1)
+
+    total = len(raw_pieces)
+    if total == 0 or incomplete or not piece_polys_dl:
+        return []
+    from shapely.ops import unary_union
+
+    got_union = unary_union(piece_polys_dl)
+    if got_union.is_empty or got_union.symmetric_difference(poly).area / max(poly.area, 1e-9) > 0.02:
+        return []
+    for idx, piece in enumerate(raw_pieces, 1):
+        if total == 1 and len(pts_scaled) == 4 and piece["shape"] == "Right Trapezoid":
+            piece["status"] = "ok"
+            side = "Left" if piece["right_angle_left"] == 1 else "Right"
+            piece["notes"] = f"Right-angle side: {side} (RightAngleLeft={piece['right_angle_left']})."
+        else:
+            extra = ""
+            if piece["shape"] == "Right Trapezoid":
+                side = "Left" if piece["right_angle_left"] == 1 else "Right"
+                extra = f"; Right-angle side: {side} (RightAngleLeft={piece['right_angle_left']})"
+            piece["notes"] = (
+                f"Decomposed piece {idx}/{total} from {len(pts_scaled)}-vertex polygon on {layer}{extra}."
+            )
+    return raw_pieces
+
+
 def _export_focus3(
     faces: Sequence[ExtractedFace],
     out_dir: Path,
@@ -1235,11 +1552,16 @@ def _export_focus3(
     rotate_z_deg: float = 0.0,
     exclude_audience: bool = False,
     audience_offset_in: float = 0.0,
+    write_html: bool = True,
+    write_fc3_file: bool = False,
+    fc3_only: bool = False,
+    include_layers: Optional[Sequence[str]] = None,
 ) -> List[Path]:
-    """Export manual-entry worksheet (CSV + MD) and calibrated zero-margin PNG underlay."""
+    """Export Focus 3 worksheet (CSV + MD + HTML + PNG) and/or native ``.fc3`` project."""
     if units not in ("ft", "m"):
         raise ValueError("Worksheet/underlay export supports --units ft or m.")
     scale = UNIT_SCALE_FROM_IN[units]
+    unit_to_m = UNIT_METER_FACTOR[units]
     tol_len = 0.05 if units == "ft" else 0.015
     seated_ear = 4.0 if units == "ft" else 1.2
     standing_ear = 5.6 if units == "ft" else 1.7
@@ -1247,9 +1569,19 @@ def _export_focus3(
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / f"{stem}_{prefix}_zones.csv"
     md_path = out_dir / f"{stem}_{prefix}_zones.md"
+    html_path = out_dir / f"{stem}_{prefix}_worksheet.html"
     png_path = out_dir / f"{stem}_{prefix}_plan.png"
+    fc3_path = out_dir / f"{stem}_ease_focus_3.fc3"
 
-    audience_faces = [] if exclude_audience else [f for f in faces if f.is_audience]
+    extra_layers = {x.strip().upper() for x in (include_layers or ()) if x and x.strip()}
+    if exclude_audience:
+        audience_faces: List[ExtractedFace] = []
+    else:
+        audience_faces = [
+            f
+            for f in faces
+            if f.is_audience or (f.layer.strip().upper() in extra_layers and abs(float(f.normal[2])) >= 0.95)
+        ]
     structural_faces = [f for f in faces if not f.is_audience]
     if not audience_faces and not exclude_audience:
         print(
@@ -1293,10 +1625,17 @@ def _export_focus3(
     rows: List[Dict[str, Any]] = []
     classified_items: List[Tuple[ExtractedFace, Dict[str, Any]]] = []
     zone_labels_for_plot: List[Tuple[str, float, float]] = []
+    zone_polygons: List[Dict[str, Any]] = []
 
     def _face_center_xy(face: ExtractedFace) -> Tuple[float, float]:
         pts = _scale_canonical_pts(face)
         return _rot_xy(float(pts[:, 0].mean()), float(pts[:, 1].mean()))
+
+    def _ring_pts_rotated(face: ExtractedFace, ring: Optional[Sequence[int]]) -> List[List[float]]:
+        if not ring:
+            return []
+        pts = _xform_face_pts(face)
+        return [[float(pts[i, 0]), float(pts[i, 1]), float(pts[i, 2])] for i in ring]
 
     for f in audience_faces:
         ring_idx = _trace_outer_ring_indices(f)
@@ -1328,6 +1667,7 @@ def _export_focus3(
             })
             lx, ly = _face_center_xy(f)
             zone_labels_for_plot.append((zid, lx, ly))
+            zone_polygons.append({"zone_id": zid, "points": [], "label_xy": [lx, ly]})
             continue
 
         # Classify in canonical room coordinates so rotating the export never swaps
@@ -1339,33 +1679,69 @@ def _export_focus3(
         ]
         cls = _classify_quad_for_focus3(pts_scaled, tol_len=tol_len)
         if cls is None:
-            zid = f"Z{len(rows) + 1:02d}"
-            rows.append({
-                "Zone ID": zid,
-                "Area ID": "A01",
-                "Layer": f.layer,
-                "Shape": "Custom/Unsupported",
-                "Status": "manual_trace_required",
-                "Orientation (deg)": "",
-                "Front Center X": "",
-                "Front Center Y": "",
-                "Front Width": "",
-                "Back Width": "",
-                "Start D": "",
-                "End D": "",
-                "Plan Depth": "",
-                "Slope Length": "",
-                "Start Z (Floor)": "",
-                "End Z (Floor)": "",
-                "Rake Angle (deg)": "",
-                "Max Fit Error": "",
-                "Units": units,
-                "Seated Ear Offset": f"{seated_ear:.2f}",
-                "Standing Ear Offset": f"{standing_ear:.2f}",
-                "Notes": f"{len(pts_scaled)}-vertex non-rectangular/non-symmetric polygon; trace manually over plan underlay.",
-            })
-            lx, ly = _face_center_xy(f)
-            zone_labels_for_plot.append((zid, lx, ly))
+            decomposed = _decompose_polygon_for_focus3(
+                pts_scaled, tol_len=tol_len, units=units, layer=f.layer
+            )
+            if not decomposed:
+                zid = f"Z{len(rows) + 1:02d}"
+                rows.append({
+                    "Zone ID": zid,
+                    "Area ID": "A01",
+                    "Layer": f.layer,
+                    "Shape": "Custom/Unsupported",
+                    "Status": "manual_trace_required",
+                    "Orientation (deg)": "",
+                    "Front Center X": "",
+                    "Front Center Y": "",
+                    "Front Width": "",
+                    "Back Width": "",
+                    "Start D": "",
+                    "End D": "",
+                    "Plan Depth": "",
+                    "Slope Length": "",
+                    "Start Z (Floor)": "",
+                    "End Z (Floor)": "",
+                    "Rake Angle (deg)": "",
+                    "Max Fit Error": "",
+                    "Units": units,
+                    "Seated Ear Offset": f"{seated_ear:.2f}",
+                    "Standing Ear Offset": f"{standing_ear:.2f}",
+                    "Notes": f"{len(pts_scaled)}-vertex non-rectangular/non-symmetric polygon; trace manually over plan underlay.",
+                })
+                lx, ly = _face_center_xy(f)
+                zone_labels_for_plot.append((zid, lx, ly))
+                zone_polygons.append({
+                    "zone_id": zid,
+                    "points": _ring_pts_rotated(f, ring_idx),
+                    "label_xy": [lx, ly],
+                })
+                continue
+
+            for piece in decomposed:
+                if abs(rotate_z_deg) > 1e-9:
+                    rx, ry = _rot_xy(float(piece["front_center_x"]), float(piece["front_center_y"]))
+                    ax_r, ay_r = _rot_xy(float(piece["anchor_x"]), float(piece["anchor_y"]))
+                    rfx, rfy = _rot_xy(float(piece["facing_vec"][0]), float(piece["facing_vec"][1]))
+                    rot_poly = [
+                        [*_rot_xy(float(p[0]), float(p[1])), float(p[2])]
+                        for p in piece["poly_pts_canon"]
+                    ]
+                    piece = {
+                        **piece,
+                        "front_center_x": rx,
+                        "front_center_y": ry,
+                        "anchor_x": ax_r,
+                        "anchor_y": ay_r,
+                        "facing_vec": (rfx, rfy),
+                        "orientation_deg": _focus3_orientation_deg(rfx, rfy),
+                        "poly_pts": rot_poly,
+                    }
+                else:
+                    piece = {**piece, "poly_pts": piece["poly_pts_canon"]}
+
+                px_avg = sum(p[0] for p in piece["poly_pts"]) / len(piece["poly_pts"])
+                py_avg = sum(p[1] for p in piece["poly_pts"]) / len(piece["poly_pts"])
+                classified_items.append((f, {**piece, "label_xy": (px_avg, py_avg)}))
             continue
 
         if abs(rotate_z_deg) > 1e-9:
@@ -1381,7 +1757,7 @@ def _export_focus3(
 
         cx_plot = float(cls["front_center_x"] - cls["facing_vec"][0] * cls["plan_depth"] * 0.5)
         cy_plot = float(cls["front_center_y"] - cls["facing_vec"][1] * cls["plan_depth"] * 0.5)
-        classified_items.append((f, {**cls, "label_xy": (cx_plot, cy_plot)}))
+        classified_items.append((f, {**cls, "label_xy": (cx_plot, cy_plot), "ring_idx": ring_idx}))
 
     def _emit_classified_row(zone_id: str, area_id: str, layer: str, c: Dict[str, Any], max_err: str = "") -> Dict[str, Any]:
         return {
@@ -1407,6 +1783,9 @@ def _export_focus3(
             "Seated Ear Offset": f"{seated_ear:.2f}",
             "Standing Ear Offset": f"{standing_ear:.2f}",
             "Notes": c.get("notes", ""),
+            "_anchor_x": c.get("anchor_x"),
+            "_anchor_y": c.get("anchor_y"),
+            "_right_angle_left": c.get("right_angle_left"),
         }
 
     if group_tiers and classified_items:
@@ -1426,14 +1805,21 @@ def _export_focus3(
             depth_dir = (-fx, -fy)
             lat_dir = (-depth_dir[1], depth_dir[0])
 
-            # Partition into collinear lateral lanes so side-by-side blocks never merge
+            # Partition into collinear lateral lanes so side-by-side blocks never merge.
+            # Keep Right Trapezoid and decomposed pieces standalone so their anchors &
+            # RightAngleLeft flags are never dropped by linear tier merging.
             lanes: List[List[Tuple[ExtractedFace, Dict[str, Any]]]] = []
             for item in members:
                 _, c = item
+                if c["shape"] == "Right Trapezoid" or c["status"] == "decomposed":
+                    lanes.append([item])
+                    continue
                 lat_pos = c["front_center_x"] * lat_dir[0] + c["front_center_y"] * lat_dir[1]
                 placed = False
                 for lane in lanes:
                     ref = lane[0][1]
+                    if ref["shape"] == "Right Trapezoid" or ref["status"] == "decomposed":
+                        continue
                     ref_lat = ref["front_center_x"] * lat_dir[0] + ref["front_center_y"] * lat_dir[1]
                     if abs(lat_pos - ref_lat) <= lat_tol and abs(c["front_width"] - ref["front_width"]) <= width_tol:
                         lane.append(item)
@@ -1467,11 +1853,17 @@ def _export_focus3(
 
                 for run in runs:
                     if len(run) == 1:
-                        _, c = run[0]
+                        f0, c = run[0]
                         zid = f"Z{z_num:02d}"
                         rows.append(_emit_classified_row(zid, "A01", layer, c, max_err="0.00"))
                         lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
                         zone_labels_for_plot.append((zid, lx, ly))
+                        pts_out = c.get("poly_pts") if c.get("poly_pts") else _ring_pts_rotated(f0, c.get("ring_idx"))
+                        zone_polygons.append({
+                            "zone_id": zid,
+                            "points": pts_out,
+                            "label_xy": [lx, ly],
+                        })
                         z_num += 1
                         continue
 
@@ -1493,11 +1885,17 @@ def _export_focus3(
 
                     total_d = max(d for d, _ in d_samples)
                     if total_d <= 1e-6 or max_w_diff > width_tol or overlapping:
-                        for a_i, (_, c) in enumerate(run, 1):
+                        for a_i, (fi, c) in enumerate(run, 1):
                             zid = f"Z{z_num:02d}"
                             rows.append(_emit_classified_row(zid, f"A{a_i:02d}", layer, c, max_err="0.00"))
                             lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
                             zone_labels_for_plot.append((zid, lx, ly))
+                            pts_out = c.get("poly_pts") if c.get("poly_pts") else _ring_pts_rotated(fi, c.get("ring_idx"))
+                            zone_polygons.append({
+                                "zone_id": zid,
+                                "points": pts_out,
+                                "label_xy": [lx, ly],
+                            })
                             z_num += 1
                         continue
 
@@ -1531,6 +1929,18 @@ def _export_focus3(
                     mx_plot = float(origin_front[0] + depth_dir[0] * total_d * 0.5)
                     my_plot = float(origin_front[1] + depth_dir[1] * total_d * 0.5)
                     zone_labels_for_plot.append((zid, mx_plot, my_plot))
+                    lat_u = (-depth_dir[1], depth_dir[0])
+                    hw_f = merged["front_width"] * 0.5
+                    hw_b = merged["back_width"] * 0.5
+                    fx0, fy0 = origin_front
+                    bx0, by0 = fx0 + depth_dir[0] * total_d, fy0 + depth_dir[1] * total_d
+                    merged_poly = [
+                        [fx0 - lat_u[0] * hw_f, fy0 - lat_u[1] * hw_f, start_z],
+                        [fx0 + lat_u[0] * hw_f, fy0 + lat_u[1] * hw_f, start_z],
+                        [bx0 + lat_u[0] * hw_b, by0 + lat_u[1] * hw_b, end_z],
+                        [bx0 - lat_u[0] * hw_b, by0 - lat_u[1] * hw_b, end_z],
+                    ]
+                    zone_polygons.append({"zone_id": zid, "points": merged_poly, "label_xy": [mx_plot, my_plot]})
                     z_num += 1
     else:
         for _, (f, c) in enumerate(classified_items, 1):
@@ -1538,6 +1948,12 @@ def _export_focus3(
             rows.append(_emit_classified_row(zid, "A01", f.layer, c, max_err="0.00"))
             lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
             zone_labels_for_plot.append((zid, lx, ly))
+            pts_out = c.get("poly_pts") if c.get("poly_pts") else _ring_pts_rotated(f, c.get("ring_idx"))
+            zone_polygons.append({
+                "zone_id": zid,
+                "points": pts_out,
+                "label_xy": [lx, ly],
+            })
 
     fieldnames = [
         "Zone ID",
@@ -1563,10 +1979,11 @@ def _export_focus3(
         "Standing Ear Offset",
         "Notes",
     ]
-    with csv_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    if not fc3_only:
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
 
     plot_faces = list(structural_faces) + list(audience_faces)
     all_pts = [_xform_face_pts(f) for f in plot_faces if f.vertices]
@@ -1663,8 +2080,89 @@ def _export_focus3(
     for zid, zx, zy in zone_labels_for_plot:
         ax.text(zx, zy, zid, color="#991B1B", fontsize=10, fontweight="bold", ha="center", va="center", zorder=6)
 
-    fig.savefig(str(png_path), dpi=100, facecolor="#FFFFFF")
+    png_buf = io.BytesIO()
+    fig.savefig(png_buf, format="png", dpi=100, facecolor="#FFFFFF")
     plt.close(fig)
+    png_bytes = png_buf.getvalue()
+
+    written: List[Path] = []
+    if not fc3_only:
+        png_path.write_bytes(png_bytes)
+        written.extend([csv_path, md_path, png_path])
+
+    if write_fc3_file:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png_bytes)) as _im:
+            img_w_px, img_h_px = _im.size
+
+        fc3_zones: List[Dict[str, Any]] = []
+        note_lines: List[str] = [f"Exported by venue-modeler from {stem} (internal units: m)."]
+        poly_by_id = {p["zone_id"]: p["points"] for p in zone_polygons}
+        for r in rows:
+            if r["Shape"] in ("Rectangle", "Trapezoid", "Right Trapezoid") and r["Front Center X"] != "":
+                z_entry: Dict[str, Any] = {
+                    "label": f"{r['Zone ID']} - {r['Layer']}",
+                    "shape": r["Shape"],
+                    "orientation_deg": float(r["Orientation (deg)"]),
+                    "front_x_m": float(r["Front Center X"]) * unit_to_m,
+                    "front_y_m": float(r["Front Center Y"]) * unit_to_m,
+                    "depth_m": float(r["Plan Depth"]) * unit_to_m,
+                    "front_width_m": float(r["Front Width"]) * unit_to_m,
+                    "back_width_m": float(r["Back Width"]) * unit_to_m,
+                    "start_d_m": float(r["Start D"]) * unit_to_m,
+                    "end_d_m": float(r["End D"]) * unit_to_m,
+                    "start_z_m": float(r["Start Z (Floor)"]) * unit_to_m,
+                    "end_z_m": float(r["End Z (Floor)"]) * unit_to_m,
+                }
+                if r.get("_anchor_x") is not None and r.get("_anchor_y") is not None:
+                    z_entry["anchor_x_m"] = float(r["_anchor_x"]) * unit_to_m
+                    z_entry["anchor_y_m"] = float(r["_anchor_y"]) * unit_to_m
+                if r.get("_right_angle_left") is not None:
+                    z_entry["right_angle_left"] = int(r["_right_angle_left"])
+                fc3_zones.append(z_entry)
+            elif r["Status"] == "manual_trace_required":
+                pts = poly_by_id.get(r["Zone ID"], [])
+                pts_txt = ", ".join(f"({pt[0]:.2f}, {pt[1]:.2f}, {pt[2]:.2f})" for pt in pts)
+                note_lines.append(
+                    f"Manual trace required — {r['Zone ID']} ({r['Layer']}): "
+                    f"{r['Notes']}" + (f" Corners [{units}]: {pts_txt}" if pts_txt else "")
+                )
+
+        write_fc3(
+            fc3_path,
+            fc3_zones,
+            title=stem,
+            notes="\n".join(note_lines),
+            layout_png_bytes=png_bytes,
+            img_width_px=img_w_px,
+            img_height_px=img_h_px,
+            world_x0_m=x0 * unit_to_m,
+            world_x1_m=x1 * unit_to_m,
+            world_y0_m=y0 * unit_to_m,
+            world_y1_m=y1 * unit_to_m,
+        )
+        written.append(fc3_path)
+
+    if fc3_only:
+        return written
+
+    if write_html:
+        write_focus3_worksheet_html(
+            html_path,
+            stem=stem,
+            units=units,
+            rows=rows,
+            zone_polygons=zone_polygons,
+            png_bytes=png_bytes,
+            png_filename=png_path.name,
+            csv_filename=csv_path.name,
+            fc3_filename=fc3_path.name if write_fc3_file else None,
+            world_bounds={"x0": x0, "x1": x1, "y0": y0, "y1": y1},
+            seated_ear=seated_ear,
+            standing_ear=standing_ear,
+        )
+        written.append(html_path)
 
     md_lines = [
         f"# EASE Focus 3 / 2D Basemap Worksheet — {stem}",
@@ -1705,9 +2203,14 @@ def _export_focus3(
     else:
         md_lines.append("*No `AUDIENCE*` faces found in the source model.*")
 
-    md_lines.extend(["", f"CSV companion: `{csv_path.name}`", ""])
+    companions = [f"CSV companion: `{csv_path.name}`"]
+    if write_html:
+        companions.append(f"Interactive HTML worksheet: `{html_path.name}`")
+    if write_fc3_file:
+        companions.append(f"Native EASE Focus 3 project: `{fc3_path.name}`")
+    md_lines.extend(["", " · ".join(companions), ""])
     md_path.write_text("\n".join(md_lines), encoding="utf-8")
-    return [csv_path, md_path, png_path]
+    return written
 
 
 # ---------------------------------------------------------------------------
@@ -1726,6 +2229,7 @@ def export_for_target(
     exclude_audience: bool = False,
     audience_offset_ft: float = 0.0,
     group_tiers: bool = False,
+    include_layers: Optional[Sequence[str]] = None,
     try_dwg: bool = False,
     extracted: Optional[Tuple[List[ExtractedFace], int, Any]] = None,
 ) -> Tuple[List[Path], TargetSpec]:
@@ -1779,8 +2283,34 @@ def export_for_target(
     stem = src.stem
 
     written: List[Path] = []
+    if "fc3" in spec.formats and "underlay" not in spec.formats:
+        written.extend(
+            _export_focus3(
+                faces,
+                dest_dir,
+                stem,
+                units=eff_units,
+                group_tiers=group_tiers,
+                prefix="ease_focus_3",
+                rotate_z_deg=eff_rot,
+                exclude_audience=exclude_audience,
+                audience_offset_in=aud_off_in,
+                write_html=False,
+                write_fc3_file=True,
+                fc3_only=True,
+                include_layers=include_layers,
+            )
+        )
+        eff_spec = replace(
+            spec,
+            import_note=_format_import_note(spec, eff_units=eff_units, eff_rot=eff_rot, use_polyface=False),
+        )
+        return written, eff_spec
+
     if "underlay" in spec.formats:
-        prefix = "ease_focus_3" if raw_key in ("ease-focus-3", "focus3") else "underlay"
+        is_focus3 = ("fc3" in spec.formats) or (raw_key in ("ease-focus-3", "focus3"))
+        prefix = "ease_focus_3" if is_focus3 else "underlay"
+        f3_rot = eff_rot
         written.extend(
             _export_focus3(
                 faces,
@@ -1789,14 +2319,17 @@ def export_for_target(
                 units=eff_units,
                 group_tiers=group_tiers,
                 prefix=prefix,
-                rotate_z_deg=eff_rot,
+                rotate_z_deg=f3_rot,
                 exclude_audience=exclude_audience,
                 audience_offset_in=aud_off_in,
+                write_html=True,
+                write_fc3_file=is_focus3,
+                include_layers=include_layers,
             )
         )
         eff_spec = replace(
             spec,
-            import_note=_format_import_note(spec, eff_units=eff_units, eff_rot=eff_rot, use_polyface=False),
+            import_note=_format_import_note(spec, eff_units=eff_units, eff_rot=f3_rot, use_polyface=False),
         )
         return written, eff_spec
 
@@ -1886,7 +2419,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--targets",
         default=None,
         help=(
-            "Comma-separated formats (ease5, dxf-polyface, dxf-3dface, obj, dae, universal, underlay) "
+            "Comma-separated formats (ease5, dxf-polyface, dxf-3dface, obj, dae, universal, underlay, fc3) "
             "or presets (fulcrum, jbl, mapp3d, coda, sketchup, ease-focus-3). "
             "Defaults to user config default_targets or 'universal'."
         ),
@@ -1899,6 +2432,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--exclude-audience", action="store_true", help="Omit AUDIENCE* faces from CAD/OBJ/DAE exports")
     parser.add_argument("--audience-offset-ft", type=float, default=0.0, help="Raise AUDIENCE* faces by this offset in feet before export")
     parser.add_argument("--group-tiers", action="store_true", help="For underlay/ease-focus-3, simplify consecutive stepped audience faces into one linear slope")
+    parser.add_argument(
+        "--include-layers",
+        default=None,
+        help="Comma-separated non-AUDIENCE layer names whose horizontal faces should also be exported as Focus 3 zones (e.g. FIELD,COURT,STAGE)",
+    )
     parser.add_argument("--dwg", action="store_true", help="For ease5 target, also emit .dwg via ODA if available")
     args = parser.parse_args(argv)
 
@@ -1931,6 +2469,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Extract (and convert DWG via ODA if needed) ONCE across all requested targets.
         extracted = extract_model_faces(src, strict=True)
         dwg_written = False
+        extra_layers = [x.strip() for x in args.include_layers.split(",") if x.strip()] if args.include_layers else None
         for t in raw_targets:
             files, spec = export_for_target(
                 src,
@@ -1943,6 +2482,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 exclude_audience=args.exclude_audience,
                 audience_offset_ft=args.audience_offset_ft,
                 group_tiers=args.group_tiers,
+                include_layers=extra_layers,
                 try_dwg=args.dwg,
                 extracted=extracted,
             )
