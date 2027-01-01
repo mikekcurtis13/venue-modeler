@@ -6,6 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 ARG ODA_DEB_URL="https://www.opendesign.com/guestfiles/get?filename=ODAFileConverter_QT6_lnxX64_11dll.deb"
 ARG ODA_DEB_SHA256=""
+ARG REQUIRE_ODA_SHA256="0"
 
 # Install Python, Xvfb fallback, and Qt6 / OpenGL / XCB runtime libraries
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -48,7 +49,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libnss3 \
       libgomp1 \
     && curl -fsSL -o /tmp/oda.deb "${ODA_DEB_URL}" \
-    && ( [ -z "${ODA_DEB_SHA256}" ] || echo "${ODA_DEB_SHA256}  /tmp/oda.deb" | sha256sum -c - ) \
+    && if [ -n "${ODA_DEB_SHA256}" ]; then \
+         echo "${ODA_DEB_SHA256}  /tmp/oda.deb" | sha256sum -c -; \
+       elif [ "${REQUIRE_ODA_SHA256}" = "1" ]; then \
+         echo "ERROR: REQUIRE_ODA_SHA256=1 but ODA_DEB_SHA256 is empty." >&2; exit 1; \
+       else \
+         echo "WARNING: ODA_DEB_SHA256 not set; skipping integrity verification of /tmp/oda.deb." >&2; \
+       fi \
     && apt-get install -y --no-install-recommends /tmp/oda.deb \
     && rm -f /tmp/oda.deb \
     && rm -rf /var/lib/apt/lists/* \

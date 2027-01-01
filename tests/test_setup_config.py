@@ -253,15 +253,15 @@ def test_oda_url_validation_and_token_cleared_on_origin_change(
     assert changed["oda_converter_url"] == "https://two.example.test"
     assert changed["oda_converter_token_set"] is False
 
-    # Project-local URL override to a different origin hides global token
+    # Project-local oda_converter_url is ignored so repos cannot redirect CAD uploads
     save_config(oda_url="https://global.example.test", oda_token="global-tok")
     (tmp_path / ".venue-modeler.json").write_text(
         json.dumps({"oda_converter_url": "https://other.example.test"}),
         encoding="utf-8",
     )
     merged = load_config(start_dir=tmp_path)
-    assert merged["oda_converter_url"] == "https://other.example.test"
-    assert merged["oda_converter_token_set"] is False
+    assert merged["oda_converter_url"] == "https://global.example.test"
+    assert merged["oda_converter_token_set"] is True
 
     # --check-oda --json runs cleanly with zero live network call when unconfigured
     (tmp_path / ".venue-modeler.json").unlink()
@@ -284,12 +284,30 @@ def test_oda_token_stdin_project_url_and_local_mode(tmp_path: Path, monkeypatch:
     assert saved["oda_converter_token_set"] is True
     assert saved["oda_converter_token"] == "***"
 
-    # Project-local oda_converter_url with different origin is picked up by BOTH check_oda_status and ease_cad,
-    # while hiding the global token for the different origin.
-    save_config(project=True, oda_url="https://project.example.test")
+    # Refusing to save oda_converter_url into project-local config
+    with pytest.raises(ValueError, match="oda_converter_url"):
+        save_config(project=True, oda_url="https://project.example.test")
+
+    # Even if manually written into .venue-modeler.json, both check_oda_status and ease_cad ignore it
+    # (and never pair ODA_CONVERTER_TOKEN from env with an untrusted project file).
+    (tmp_path / ".venue-modeler.json").write_text(
+        json.dumps({"oda_converter_url": "https://project.example.test"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ODA_CONVERTER_TOKEN", "env-only-secret")
+    monkeypatch.delenv("ODA_CONVERTER_URL", raising=False)
     ec_url, ec_tok = _read_oda_config_fallback(start_dir=tmp_path)
-    assert ec_url == "https://project.example.test"
-    assert ec_tok == ""
+    assert ec_url == "https://global.example.test"
+    assert ec_tok == "stdin-secret-token"
+    status_proj = check_oda_status(start_dir=tmp_path)
+    assert status_proj["remote_url"] == "https://global.example.test"
+    assert status_proj["remote_source"] == "global_config"
+
+    # Also verify with NO global config at all: project URL alone never triggers remote ODA
+    save_config(clear_oda=True)
+    ec_url2, ec_tok2 = _read_oda_config_fallback(start_dir=tmp_path)
+    assert ec_url2 == "" and ec_tok2 == ""
+    monkeypatch.delenv("ODA_CONVERTER_TOKEN", raising=False)
 
     # ODA_MODE=local skips remote URL validation even if ODA_CONVERTER_URL is invalid
     monkeypatch.setenv("ODA_MODE", "local")

@@ -47,5 +47,5 @@ docker run --rm -p 127.0.0.1:8080:8080 -e ODA_CONVERTER_TOKEN=devtoken headless-
 ## Notes
 
 - `server.py` runs `ODAFileConverter` with `QT_QPA_PLATFORM=offscreen` first and automatically falls back to `xvfb-run -a` (`QT_QPA_PLATFORM=xcb`) if a build requires a virtual X11 display.
-- To pin a different ODA Linux `.deb` URL at build time, pass `--build-arg ODA_DEB_URL=...` (or set `ODA_DEB_URL` as a Railway build variable).
+- To pin and enforce a specific ODA Linux `.deb` URL and checksum at build time, pass `--build-arg ODA_DEB_URL=... --build-arg ODA_DEB_SHA256=<sha256> --build-arg REQUIRE_ODA_SHA256=1` (or set them as Railway build variables).
 - No `.deb` binaries or secrets are committed to this repository.

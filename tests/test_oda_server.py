@@ -92,7 +92,7 @@ def test_oda_server_auth_health_validation_and_convert(monkeypatch: pytest.Monke
         code, _ = _post(f"{base}/convert?from=dxf&to=dwg", b"RAW_DXF", {"Authorization": "Bearer topsecret"})
         assert code == 504
 
-        # Concurrency limit returns 429 when semaphore is exhausted
+        # Concurrency limit returns 429 when conversion semaphore is exhausted
         monkeypatch.setattr(mod, "QUEUE_TIMEOUT_S", 0.05)
         monkeypatch.setattr(mod, "_CONVERT_SEM", threading.BoundedSemaphore(1))
         mod._CONVERT_SEM.acquire()
@@ -101,6 +101,28 @@ def test_oda_server_auth_health_validation_and_convert(monkeypatch: pytest.Monke
             assert code == 429
         finally:
             mod._CONVERT_SEM.release()
+
+        # Upload admission limit returns 429 when upload semaphore is exhausted
+        monkeypatch.setattr(mod, "_UPLOAD_SEM", threading.BoundedSemaphore(1))
+        mod._UPLOAD_SEM.acquire()
+        try:
+            code, _ = _post(f"{base}/convert?from=dxf&to=dwg", b"RAW_DXF", {"Authorization": "Bearer topsecret"})
+            assert code == 429
+        finally:
+            mod._UPLOAD_SEM.release()
+
+        # Disk full (ENOSPC) during staging maps to 507, not 408
+        import errno
+        orig_open = Path.open
+
+        def enospc_open(self, mode="r", *args, **kwargs):
+            if "w" in mode and self.name.startswith("model."):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return orig_open(self, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", enospc_open)
+        code, _ = _post(f"{base}/convert?from=dxf&to=dwg", b"RAW_DXF", {"Authorization": "Bearer topsecret"})
+        assert code == 507
     finally:
         server.shutdown()
         server.server_close()
