@@ -1176,6 +1176,25 @@ def _export_focus3(
         )
         return np.asarray(pts, dtype=float)
 
+    def _scale_canonical_pts(face: ExtractedFace) -> np.ndarray:
+        z_off = audience_offset_in if face.is_audience else 0.0
+        pts = _rotate_and_scale_pts(
+            face.vertices,
+            rotate_z_deg=0.0,
+            scale=scale,
+            audience_offset_in=z_off,
+        )
+        return np.asarray(pts, dtype=float)
+
+    rot_rad = math.radians(rotate_z_deg)
+    rot_cos = math.cos(rot_rad)
+    rot_sin = math.sin(rot_rad)
+
+    def _rot_xy(x: float, y: float) -> Tuple[float, float]:
+        if abs(rotate_z_deg) <= 1e-9:
+            return (x, y)
+        return (x * rot_cos - y * rot_sin, x * rot_sin + y * rot_cos)
+
     audience_faces.sort(
         key=lambda f: (f.layer, round(float(np.mean([v[2] for v in f.vertices])), 2), f.face_index)
     )
@@ -1185,8 +1204,8 @@ def _export_focus3(
     zone_labels_for_plot: List[Tuple[str, float, float]] = []
 
     def _face_center_xy(face: ExtractedFace) -> Tuple[float, float]:
-        pts = _xform_face_pts(face)
-        return (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
+        pts = _scale_canonical_pts(face)
+        return _rot_xy(float(pts[:, 0].mean()), float(pts[:, 1].mean()))
 
     for f in audience_faces:
         ring_idx = _trace_outer_ring_indices(f)
@@ -1220,9 +1239,11 @@ def _export_focus3(
             zone_labels_for_plot.append((zid, lx, ly))
             continue
 
-        xformed = _xform_face_pts(f)
+        # Classify in canonical room coordinates so rotating the export never swaps
+        # width/depth or flips facing orientation on flat seating rectangles.
+        canon_pts = _scale_canonical_pts(f)
         pts_scaled = [
-            (float(xformed[i, 0]), float(xformed[i, 1]), float(xformed[i, 2]))
+            (float(canon_pts[i, 0]), float(canon_pts[i, 1]), float(canon_pts[i, 2]))
             for i in ring_idx
         ]
         cls = _classify_quad_for_focus3(pts_scaled, tol_len=tol_len)
@@ -1255,6 +1276,17 @@ def _export_focus3(
             lx, ly = _face_center_xy(f)
             zone_labels_for_plot.append((zid, lx, ly))
             continue
+
+        if abs(rotate_z_deg) > 1e-9:
+            rx, ry = _rot_xy(float(cls["front_center_x"]), float(cls["front_center_y"]))
+            rfx, rfy = _rot_xy(float(cls["facing_vec"][0]), float(cls["facing_vec"][1]))
+            cls = {
+                **cls,
+                "front_center_x": rx,
+                "front_center_y": ry,
+                "facing_vec": (rfx, rfy),
+                "orientation_deg": _focus3_orientation_deg(rfx, rfy),
+            }
 
         cx_plot = float(cls["front_center_x"] - cls["facing_vec"][0] * cls["plan_depth"] * 0.5)
         cy_plot = float(cls["front_center_y"] - cls["facing_vec"][1] * cls["plan_depth"] * 0.5)
@@ -1292,8 +1324,11 @@ def _export_focus3(
             ori_bucket = int(round((c["orientation_deg"] % 360.0) / 5.0)) % 72
             groups[(f.layer, ori_bucket)].append((f, c))
 
-        lat_tol = max(tol_len * 4, 0.25)
-        width_tol = max(tol_len * 4, 0.2)
+        u_scale = 1.0 if units == "ft" else 0.3048
+        lat_tol = 0.25 * u_scale
+        width_tol = 0.20 * u_scale
+        overlap_tol = 0.10 * u_scale
+        max_gap_tol = 1.0 * u_scale
         z_num = len(rows) + 1
         for (layer, _), members in groups.items():
             fx, fy = members[0][1]["facing_vec"]
@@ -1317,75 +1352,95 @@ def _export_focus3(
                     lanes.append([item])
 
             for lane in lanes:
-                if len(lane) == 1:
-                    _, c = lane[0]
-                    zid = f"Z{z_num:02d}"
-                    rows.append(_emit_classified_row(zid, "A01", layer, c, max_err="0.00"))
-                    lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
-                    zone_labels_for_plot.append((zid, lx, ly))
-                    z_num += 1
-                    continue
-
                 lane.sort(
                     key=lambda item: item[1]["front_center_x"] * depth_dir[0] + item[1]["front_center_y"] * depth_dir[1]
                 )
-                origin_front = (lane[0][1]["front_center_x"], lane[0][1]["front_center_y"])
+                # Split lanes across depth gaps (aisles/vomitories) so non-contiguous blocks never bridge
+                runs: List[List[Tuple[ExtractedFace, Dict[str, Any]]]] = []
+                for item in lane:
+                    _, c = item
+                    if not runs:
+                        runs.append([item])
+                        continue
+                    prev_c = runs[-1][-1][1]
+                    prev_end_proj = (
+                        prev_c["front_center_x"] * depth_dir[0]
+                        + prev_c["front_center_y"] * depth_dir[1]
+                        + prev_c["plan_depth"]
+                    )
+                    cur_start_proj = c["front_center_x"] * depth_dir[0] + c["front_center_y"] * depth_dir[1]
+                    if cur_start_proj - prev_end_proj > max_gap_tol:
+                        runs.append([item])
+                    else:
+                        runs[-1].append(item)
 
-                d_samples: List[Tuple[float, float]] = []
-                max_w_diff = 0.0
-                overlapping = False
-                prev_d1: Optional[float] = None
-                for _, c in lane:
-                    d0 = (c["front_center_x"] - origin_front[0]) * depth_dir[0] + (c["front_center_y"] - origin_front[1]) * depth_dir[1]
-                    d1 = d0 + c["plan_depth"]
-                    if prev_d1 is not None and d0 < prev_d1 - max(tol_len * 2, 0.1):
-                        overlapping = True
-                    prev_d1 = d1
-                    d_samples.append((d0, c["start_z"]))
-                    d_samples.append((d1, c["end_z"]))
-                    max_w_diff = max(max_w_diff, abs(c["front_width"] - lane[0][1]["front_width"]))
-
-                total_d = max(d for d, _ in d_samples)
-                if total_d <= 1e-6 or max_w_diff > width_tol or overlapping:
-                    for a_i, (_, c) in enumerate(lane, 1):
+                for run in runs:
+                    if len(run) == 1:
+                        _, c = run[0]
                         zid = f"Z{z_num:02d}"
-                        rows.append(_emit_classified_row(zid, f"A{a_i:02d}", layer, c, max_err="0.00"))
+                        rows.append(_emit_classified_row(zid, "A01", layer, c, max_err="0.00"))
                         lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
                         zone_labels_for_plot.append((zid, lx, ly))
                         z_num += 1
-                    continue
+                        continue
 
-                ds = np.array([p[0] for p in d_samples], dtype=float)
-                zs = np.array([p[1] for p in d_samples], dtype=float)
-                slope, intercept = np.polyfit(ds, zs, 1)
-                fit_zs = slope * ds + intercept
-                max_err = float(np.max(np.abs(zs - fit_zs)))
-                start_z = float(intercept)
-                end_z = float(slope * total_d + intercept)
-                rise = end_z - start_z
-                merged = {
-                    "shape": lane[0][1]["shape"],
-                    "status": "grouped_simplified",
-                    "orientation_deg": lane[0][1]["orientation_deg"],
-                    "front_center_x": origin_front[0],
-                    "front_center_y": origin_front[1],
-                    "front_width": lane[0][1]["front_width"],
-                    "back_width": lane[-1][1]["back_width"],
-                    "start_d": 0.0,
-                    "end_d": total_d,
-                    "plan_depth": total_d,
-                    "slope_length": math.hypot(total_d, rise),
-                    "start_z": start_z,
-                    "end_z": end_z,
-                    "rake_deg": math.degrees(math.atan2(rise, total_d)),
-                    "notes": f"Simplified from {len(lane)} stepped tiers on {layer} (max vertical fit error {max_err:.2f} {units}).",
-                }
-                zid = f"Z{z_num:02d}"
-                rows.append(_emit_classified_row(zid, "A01", layer, merged, max_err=f"{max_err:.3f}"))
-                mx_plot = float(origin_front[0] + depth_dir[0] * total_d * 0.5)
-                my_plot = float(origin_front[1] + depth_dir[1] * total_d * 0.5)
-                zone_labels_for_plot.append((zid, mx_plot, my_plot))
-                z_num += 1
+                    origin_front = (run[0][1]["front_center_x"], run[0][1]["front_center_y"])
+
+                    d_samples: List[Tuple[float, float]] = []
+                    max_w_diff = 0.0
+                    overlapping = False
+                    prev_d1: Optional[float] = None
+                    for _, c in run:
+                        d0 = (c["front_center_x"] - origin_front[0]) * depth_dir[0] + (c["front_center_y"] - origin_front[1]) * depth_dir[1]
+                        d1 = d0 + c["plan_depth"]
+                        if prev_d1 is not None and d0 < prev_d1 - overlap_tol:
+                            overlapping = True
+                        prev_d1 = d1
+                        d_samples.append((d0, c["start_z"]))
+                        d_samples.append((d1, c["end_z"]))
+                        max_w_diff = max(max_w_diff, abs(c["front_width"] - run[0][1]["front_width"]))
+
+                    total_d = max(d for d, _ in d_samples)
+                    if total_d <= 1e-6 or max_w_diff > width_tol or overlapping:
+                        for a_i, (_, c) in enumerate(run, 1):
+                            zid = f"Z{z_num:02d}"
+                            rows.append(_emit_classified_row(zid, f"A{a_i:02d}", layer, c, max_err="0.00"))
+                            lx, ly = c.get("label_xy", (c["front_center_x"], c["front_center_y"]))
+                            zone_labels_for_plot.append((zid, lx, ly))
+                            z_num += 1
+                        continue
+
+                    ds = np.array([p[0] for p in d_samples], dtype=float)
+                    zs = np.array([p[1] for p in d_samples], dtype=float)
+                    slope, intercept = np.polyfit(ds, zs, 1)
+                    fit_zs = slope * ds + intercept
+                    max_err = float(np.max(np.abs(zs - fit_zs)))
+                    start_z = float(intercept)
+                    end_z = float(slope * total_d + intercept)
+                    rise = end_z - start_z
+                    merged = {
+                        "shape": run[0][1]["shape"],
+                        "status": "grouped_simplified",
+                        "orientation_deg": run[0][1]["orientation_deg"],
+                        "front_center_x": origin_front[0],
+                        "front_center_y": origin_front[1],
+                        "front_width": run[0][1]["front_width"],
+                        "back_width": run[-1][1]["back_width"],
+                        "start_d": 0.0,
+                        "end_d": total_d,
+                        "plan_depth": total_d,
+                        "slope_length": math.hypot(total_d, rise),
+                        "start_z": start_z,
+                        "end_z": end_z,
+                        "rake_deg": math.degrees(math.atan2(rise, total_d)),
+                        "notes": f"Simplified from {len(run)} stepped tiers on {layer} (max vertical fit error {max_err:.2f} {units}).",
+                    }
+                    zid = f"Z{z_num:02d}"
+                    rows.append(_emit_classified_row(zid, "A01", layer, merged, max_err=f"{max_err:.3f}"))
+                    mx_plot = float(origin_front[0] + depth_dir[0] * total_d * 0.5)
+                    my_plot = float(origin_front[1] + depth_dir[1] * total_d * 0.5)
+                    zone_labels_for_plot.append((zid, mx_plot, my_plot))
+                    z_num += 1
     else:
         for _, (f, c) in enumerate(classified_items, 1):
             zid = f"Z{len(rows) + 1:02d}"
