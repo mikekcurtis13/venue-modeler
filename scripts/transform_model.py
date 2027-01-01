@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
+import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -101,15 +104,30 @@ def _reverse_face_record(raw_indices: Sequence[int]) -> List[int]:
 
     In DXF polyface face records, a negative 1-based vertex index `-k` marks the
     edge starting at that slot (slot j -> slot (j+1) % m) as invisible.
+    Repeated vertices (trailing, leading, or wraparound) represent degenerate
+    zero-length edges and are removed while preserving visibility of each real edge.
     """
     active = [int(i) for i in raw_indices if int(i) != 0]
-    if len(active) == 4 and abs(active[2]) == abs(active[3]):
-        active = active[:3]
-    m = len(active)
-    if m < 3:
+    if len(active) < 3:
         return active
-    verts = [abs(v) for v in active]
-    edge_vis = [v > 0 for v in active]
+
+    # Drop degenerate zero-length edges (e.g. [1,2,3,-3], [1,2,-3,3], [1,2,3,1], [1,1,2,3])
+    # while preserving the visibility flag of each non-degenerate edge.
+    clean: List[Tuple[int, bool]] = []
+    n_act = len(active)
+    for j in range(n_act):
+        v_cur = active[j]
+        v_nxt = active[(j + 1) % n_act]
+        if abs(v_cur) == abs(v_nxt):
+            continue
+        clean.append((abs(v_cur), v_cur > 0))
+
+    m = len(clean)
+    if m < 3:
+        return [v if vis else -v for v, vis in clean]
+
+    verts = [v for v, _ in clean]
+    edge_vis = [vis for _, vis in clean]
     out: List[int] = []
     for i in range(m):
         v_id = verts[m - 1 - i]
@@ -160,24 +178,27 @@ def _compute_preset_origin_in(
     arr_all = np.vstack(all_pts)
     cx = 0.5 * float(arr_all[:, 0].min() + arr_all[:, 0].max())
     cy = 0.5 * float(arr_all[:, 1].min() + arr_all[:, 1].max())
+    global_min_z = float(arr_all[:, 2].min())
 
     floor_pts = [p for lyr, pts in by_layer.items() if lyr == "FLOOR" or lyr.startswith("FLOOR ") for p in pts]
     arr_floor = np.vstack(floor_pts) if floor_pts else arr_all
-    min_z = float(arr_floor[:, 2].min())
+    floor_min_z = float(arr_floor[:, 2].min())
 
     key = preset.strip().lower()
     if key == "center-floor":
-        return np.array([cx, cy, min_z], dtype=float)
+        return np.array([cx, cy, floor_min_z], dtype=float)
     if key == "min-z":
-        return np.array([0.0, 0.0, min_z], dtype=float)
+        return np.array([0.0, 0.0, global_min_z], dtype=float)
     if key == "downstage-center":
         stage_pts = [p for lyr, pts in by_layer.items() if lyr == "STAGE" or lyr.startswith("STAGE ") for p in pts]
         if stage_pts:
-            y_ref = float(np.vstack(stage_pts)[:, 1].min())
-        else:
-            aud_pts = [p for lyr, pts in by_layer.items() if lyr == "AUDIENCE" or lyr.startswith("AUDIENCE ") for p in pts]
-            y_ref = float(np.vstack(aud_pts)[:, 1].max()) if aud_pts else cy
-        return np.array([cx, y_ref, min_z], dtype=float)
+            arr_stage = np.vstack(stage_pts)
+            stage_cx = 0.5 * float(arr_stage[:, 0].min() + arr_stage[:, 0].max())
+            y_ref = float(arr_stage[:, 1].min())
+            return np.array([stage_cx, y_ref, floor_min_z], dtype=float)
+        aud_pts = [p for lyr, pts in by_layer.items() if lyr == "AUDIENCE" or lyr.startswith("AUDIENCE ") for p in pts]
+        y_ref = float(np.vstack(aud_pts)[:, 1].max()) if aud_pts else cy
+        return np.array([cx, y_ref, floor_min_z], dtype=float)
     raise ValueError(f"Unknown --origin-preset {preset!r}. Expected: center-floor, downstage-center, min-z.")
 
 
@@ -285,7 +306,35 @@ def transform_model(
     if not src.is_file():
         raise FileNotFoundError(f"Input model not found: {src}")
 
+    out_p = Path(output_path)
+    want_dwg = out_p.suffix.lower() == ".dwg"
+    dxf_out = out_p.with_suffix(".dxf") if want_dwg else (out_p if out_p.suffix.lower() == ".dxf" else Path(f"{out_p}.dxf"))
+
+    src_resolved = src.resolve()
+    if dxf_out.resolve() == src_resolved or (want_dwg and out_p.resolve() == src_resolved):
+        raise ValueError(
+            f"Refusing to overwrite input model {src}; choose a different output path."
+        )
+
+    x_src: Optional[Path] = None
+    x_dst: Optional[Path] = None
+    spks_in: Optional[List[Speaker]] = None
+    if xld_in is not None:
+        x_src = Path(xld_in)
+        if not x_src.is_file():
+            raise FileNotFoundError(f"Input .xld file not found: {x_src}")
+        if xld_out is not None:
+            x_dst = Path(xld_out)
+        else:
+            x_dst = x_src.with_name(f"{x_src.stem}_transformed{x_src.suffix or '.xld'}")
+        if x_dst.resolve() == x_src.resolve():
+            raise ValueError(
+                f"Refusing to overwrite input .xld file {x_src}; choose a different --xld-out path."
+            )
+        spks_in = read_xld(x_src)
+
     tmp_ctx = None
+    staged_tmps: List[Path] = []
     try:
         if src.suffix.lower() == ".dwg":
             dxf_src, tmp_ctx = convert_dwg_to_temp_dxf(src)
@@ -293,6 +342,19 @@ def transform_model(
             dxf_src = src
 
         doc = ezdxf.readfile(str(dxf_src))
+
+        unsupported: Counter[str] = Counter()
+        for ent in doc.modelspace():
+            t = ent.dxftype()
+            if (t == "POLYLINE" and ent.is_poly_face_mesh) or t == "3DFACE":
+                continue
+            unsupported[t] += 1
+        if unsupported:
+            summary = ", ".join(f"{cnt} {et}" for et, cnt in sorted(unsupported.items()))
+            raise ValueError(
+                f"Input model contains unsupported non-mesh entities that would not be transformed: {summary}."
+            )
+
         if in_units is None:
             ins = int(doc.header.get("$INSUNITS", 0))
             if ins not in INSUNITS_TO_UNIT:
@@ -323,6 +385,10 @@ def transform_model(
             shift_in = np.array([float(translate[0]), float(translate[1]), float(translate[2])], dtype=float) * shift_scale_in
         else:
             shift_in = np.zeros(3, dtype=float)
+
+        spks_new: List[Speaker] = []
+        if spks_in is not None:
+            spks_new = transform_speakers(spks_in, shift_in=shift_in, linear_mat=linear_mat, det=det)
 
         polyface_count = 0
         face3d_count = 0
@@ -355,64 +421,117 @@ def transform_model(
                         vertex_count += 1
             elif t == "3DFACE":
                 face3d_count += 1
+                orig_in: List[np.ndarray] = []
                 pts_new: List[Tuple[float, float, float]] = []
                 for attr in ("vtx0", "vtx1", "vtx2", "vtx3"):
                     p = getattr(ent.dxf, attr)
                     p_in = np.array([p.x, p.y, p.z], dtype=float) * scale_to_in
+                    orig_in.append(p_in)
                     p_new = linear_mat @ (p_in + shift_in)
                     pts_new.append((float(p_new[0]), float(p_new[1]), float(p_new[2])))
                     vertex_count += 1
                 if reverse_winding:
-                    is_tri = np.allclose(pts_new[2], pts_new[3], atol=1e-9)
-                    m = 3 if is_tri else 4
+                    # Strictly absolute tolerance on original coords so large survey coordinates
+                    # never collapse narrow valid quads into triangles.
+                    is_tri = bool(np.allclose(orig_in[2], orig_in[3], rtol=0.0, atol=1e-9))
                     old_flags = int(ent.dxf.get("invisible", 0))
-                    # In 3DFACE, bit j (1<<j) marks edge j -> (j+1)%m as invisible
                     new_flags = 0
-                    for i in range(m):
-                        orig_edge = (m - 2 - i) % m
-                        if old_flags & (1 << orig_edge):
-                            new_flags |= 1 << i
-                    rev_pts = list(reversed(pts_new[:m]))
                     if is_tri:
-                        rev_pts.append(rev_pts[2])
+                        # Triangular 3DFACE stores [p0, p1, p2, p2]:
+                        # bit 0 (1): p0->p1, bit 1 (2): p1->p2, bit 2 (4): p2->p2, bit 3 (8): p2->p0
+                        rev_pts = [pts_new[2], pts_new[1], pts_new[0], pts_new[0]]
+                        if old_flags & 2:
+                            new_flags |= 1  # old p1->p2 becomes new p2->p1
+                        if old_flags & 1:
+                            new_flags |= 2  # old p0->p1 becomes new p1->p0
+                        if old_flags & 4:
+                            new_flags |= 4  # degenerate edge
+                        if old_flags & 8:
+                            new_flags |= 8  # old closing p2->p0 becomes new closing p0->p2
+                    else:
+                        # Quad 3DFACE: bit j (1<<j) marks edge j -> (j+1)%4 as invisible
+                        for i in range(4):
+                            orig_edge = (4 - 2 - i) % 4
+                            if old_flags & (1 << orig_edge):
+                                new_flags |= 1 << i
+                        rev_pts = list(reversed(pts_new))
                     ent.dxf.vtx0, ent.dxf.vtx1, ent.dxf.vtx2, ent.dxf.vtx3 = rev_pts
                     ent.dxf.invisible = new_flags
                 else:
                     ent.dxf.vtx0, ent.dxf.vtx1, ent.dxf.vtx2, ent.dxf.vtx3 = pts_new
 
-        # Canonical EASE 5 output metadata: inches, R2018
-        doc.header["$INSUNITS"] = 1
-        doc.header["$MEASUREMENT"] = 0
+        # Canonical EASE 5 output metadata: R2018 (AC1032) inches
+        if doc.dxfversion != "AC1032":
+            from ezdxf.addons import Importer
 
-        out_p = Path(output_path)
-        want_dwg = out_p.suffix.lower() == ".dwg"
-        dxf_out = out_p.with_suffix(".dxf") if want_dwg else (out_p if out_p.suffix.lower() == ".dxf" else Path(f"{out_p}.dxf"))
+            out_doc = ezdxf.new("R2018")
+            for lyr in doc.layers:
+                name = lyr.dxf.name
+                if name not in out_doc.layers:
+                    out_doc.layers.add(
+                        name,
+                        color=lyr.dxf.color,
+                        linetype=lyr.dxf.linetype if lyr.dxf.linetype in out_doc.linetypes else "Continuous",
+                    )
+            imp = Importer(doc, out_doc)
+            imp.import_modelspace()
+            imp.finalize()
+            save_doc = out_doc
+        else:
+            save_doc = doc
+        save_doc.header["$INSUNITS"] = 1
+        save_doc.header["$MEASUREMENT"] = 0
+
+        # Stage all outputs to temp files and atomically publish only after all succeed.
         dxf_out.parent.mkdir(parents=True, exist_ok=True)
-        doc.saveas(str(dxf_out))
+        fd_dxf, dxf_tmp_name = tempfile.mkstemp(prefix=".xform_", suffix=".dxf", dir=str(dxf_out.parent))
+        os.close(fd_dxf)
+        dxf_tmp = Path(dxf_tmp_name)
+        staged_tmps.append(dxf_tmp)
+        save_doc.saveas(str(dxf_tmp))
 
-        dwg_out: Optional[Path] = None
+        dwg_tmp: Optional[Path] = None
         if want_dwg:
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            fd_dwg, dwg_tmp_name = tempfile.mkstemp(prefix=".xform_", suffix=".dwg", dir=str(out_p.parent))
+            os.close(fd_dwg)
+            dwg_tmp = Path(dwg_tmp_name)
+            staged_tmps.append(dwg_tmp)
             try:
-                dwg_out = convert_dxf_to_dwg(dxf_out, out_p)
+                convert_dxf_to_dwg(dxf_tmp, dwg_tmp)
             except ODANotFoundError as exc:
                 if require_dwg:
                     raise
                 print(f"[transform_model] WARNING: {exc}", file=sys.stderr)
+                dwg_tmp.unlink(missing_ok=True)
+                staged_tmps.remove(dwg_tmp)
+                dwg_tmp = None
+
+        xld_tmp: Optional[Path] = None
+        speakers_transformed = 0
+        if x_dst is not None:
+            x_dst.parent.mkdir(parents=True, exist_ok=True)
+            fd_xld, xld_tmp_name = tempfile.mkstemp(prefix=".xform_", suffix=x_dst.suffix or ".xld", dir=str(x_dst.parent))
+            os.close(fd_xld)
+            xld_tmp = Path(xld_tmp_name)
+            staged_tmps.append(xld_tmp)
+            write_xld(spks_new, xld_tmp)
+            speakers_transformed = len(spks_new)
+
+        os.replace(dxf_tmp, dxf_out)
+        staged_tmps.remove(dxf_tmp)
+
+        dwg_out: Optional[Path] = None
+        if dwg_tmp is not None:
+            os.replace(dwg_tmp, out_p)
+            staged_tmps.remove(dwg_tmp)
+            dwg_out = out_p
 
         xld_written: Optional[Path] = None
-        speakers_transformed = 0
-        if xld_in is not None:
-            x_src = Path(xld_in)
-            if not x_src.is_file():
-                raise FileNotFoundError(f"Input .xld file not found: {x_src}")
-            if xld_out is not None:
-                x_dst = Path(xld_out)
-            else:
-                x_dst = x_src.with_name(f"{x_src.stem}_transformed{x_src.suffix or '.xld'}")
-            spks = read_xld(x_src)
-            spks_new = transform_speakers(spks, shift_in=shift_in, linear_mat=linear_mat, det=det)
-            xld_written = write_xld(spks_new, x_dst)
-            speakers_transformed = len(spks_new)
+        if xld_tmp is not None and x_dst is not None:
+            os.replace(xld_tmp, x_dst)
+            staged_tmps.remove(xld_tmp)
+            xld_written = x_dst
 
         return {
             "dxf_path": str(dxf_out),
@@ -428,6 +547,10 @@ def transform_model(
             "determinant": det,
             "winding_reversed": reverse_winding,
         }
+    except Exception:
+        for tmp_p in staged_tmps:
+            tmp_p.unlink(missing_ok=True)
+        raise
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()

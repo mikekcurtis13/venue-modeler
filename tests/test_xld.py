@@ -315,3 +315,27 @@ def test_xld_roundtrip_phase_watts_and_input_validation(tmp_path: Path):
     with pytest.raises(ValueError, match="Position"):
         read_xld(bad_xld)
 
+    # Interior empty CSV slots must preserve column positions (no 1000x delay shift)
+    sparse_xld = tmp_path / "sparse.xld"
+    sparse_xld.write_text(
+        '"FileType","Loudspeakers"\n'
+        '"Format",4.1\n'
+        '"LengthUnit","m"\n'
+        '"Label","S1"\n'
+        '"Position",1.0,2.0,3.0\n'
+        '"Ver/Hor/Rot",-15,,30\n'
+        '"Speaker","Box-10"\n'
+        '"Delay/Align",,500\n',
+        encoding="utf-8",
+    )
+    sp_sparse = read_xld(sparse_xld)[0]
+    assert abs(sp_sparse.ver_deg - (-15.0)) < 1e-4
+    assert abs(sp_sparse.hor_deg - 0.0) < 1e-4
+    assert abs(sp_sparse.rot_deg - 30.0) < 1e-4
+    assert abs(sp_sparse.delay_ms - 0.5) < 1e-6  # 500 us = 0.5 ms, NOT 500 ms
+
+    blank_pos_xld = tmp_path / "blank_pos.xld"
+    blank_pos_xld.write_text('"Label","S1"\n"Position",1.0,,3.0\n"Speaker","Box-10"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Position"):
+        read_xld(blank_pos_xld)
+
