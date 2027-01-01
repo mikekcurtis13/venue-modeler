@@ -883,7 +883,7 @@ def check_model(
         if three_d_face_count > 0:
             errors.append(
                 f"Found {three_d_face_count} 3DFACE entities. "
-                "EASE models must use POLYLINE polyfaces (run merge_coplanar.py)."
+                "EASE models must use POLYLINE polyfaces (run 'venue-modeler merge' / merge_coplanar.py)."
             )
         if unmerged_other:
             summary = ", ".join(f"{cnt} {et}" for et, cnt in sorted(unmerged_other.items()))
@@ -1033,9 +1033,15 @@ def check_model(
                 "Indoor EASE models must be closed (use --outdoor for open-air venues)."
             )
         if non_manifold_edges > 0:
-            errors.append(
-                f"{non_manifold_edges} non-manifold edge(s) shared by 3 or more faces."
-            )
+            if outdoor:
+                warnings.append(
+                    f"{non_manifold_edges} non-manifold edge(s) shared by 3 or more faces "
+                    "(advisory in --outdoor mode; review press-box/parapet/scoreboard junctions)."
+                )
+            else:
+                errors.append(
+                    f"{non_manifold_edges} non-manifold edge(s) shared by 3 or more faces."
+                )
         if flipped_edges > 0:
             errors.append(
                 f"{flipped_edges} edge(s) have inconsistent (flipped) face normals."
@@ -1153,6 +1159,15 @@ def check_model(
                 outdoor=outdoor,
             )
         )
+
+        # Detect EASE 5 re-exports that collapse all surfaces onto one default layer
+        if len(layer_counts) == 1:
+            only_layer = next(iter(layer_counts.keys()))
+            if " ".join(only_layer.upper().split()) == "DEFAULT 100% REFLECTIVE":
+                warnings.append(
+                    f"All faces are on '{only_layer}' (typical EASE 5 re-export with collapsed acoustic layers); "
+                    "validate and export from the pre-EASE canonical DXF/DWG."
+                )
 
         if preview_path is not None and faces:
             render_preview(faces, Path(preview_path), title=src.name, defects=defects)
@@ -1688,11 +1703,14 @@ def _print_report(report: QAReport) -> None:
         f"({report.structural_face_count} structural, {report.audience_face_count} audience)"
     )
     print(f"3DFACEs:    {report.three_d_face_count}")
-    print(
-        f"Extents:    X [{report.bbox_ft['x'][0]:.2f}, {report.bbox_ft['x'][1]:.2f}] ft | "
-        f"Y [{report.bbox_ft['y'][0]:.2f}, {report.bbox_ft['y'][1]:.2f}] ft | "
-        f"Z [{report.bbox_ft['z'][0]:.2f}, {report.bbox_ft['z'][1]:.2f}] ft"
-    )
+    if report.face_count > 0:
+        print(
+            f"Extents:    X [{report.bbox_ft['x'][0]:.2f}, {report.bbox_ft['x'][1]:.2f}] ft | "
+            f"Y [{report.bbox_ft['y'][0]:.2f}, {report.bbox_ft['y'][1]:.2f}] ft | "
+            f"Z [{report.bbox_ft['z'][0]:.2f}, {report.bbox_ft['z'][1]:.2f}] ft"
+        )
+    else:
+        print("Extents:    N/A (no polyface surfaces)")
     print(f"Non-planar: {report.non_planar_faces} | Overlaps: {report.overlapping_faces}")
     print(
         f"Edges:      {report.open_edges} open, "
@@ -1823,7 +1841,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "audience_face_count": report.audience_face_count,
             "three_d_face_count": report.three_d_face_count,
             "layer_counts": report.layer_counts,
-            "bbox_ft": report.bbox_ft,
+            "bbox_ft": report.bbox_ft if report.face_count > 0 else None,
             "non_planar_faces": report.non_planar_faces,
             "overlapping_faces": report.overlapping_faces,
             "open_edges": report.open_edges,
