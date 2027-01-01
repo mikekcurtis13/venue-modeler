@@ -113,15 +113,40 @@ Client SketchUp or Revit 3D exports usually arrive as hundreds or thousands of `
 
 When a client has no architectural drawings (common for outdoor amphitheaters, stadiums, ballparks, churches, and older civic venues):
 
-1. **Footprint from Google Maps / Google Earth / Esri Aerials:**
-   - Measure the building or stadium footprint, field centerline, seating bowl edges, and press-box/canopy overhangs in Google Maps (Measure Distance), Google Earth Pro (`.kml` / `.kmz` polygons), or Esri World Imagery tiles.
-   - Establish a local tangent plane origin at midfield or downstage center and rotate the field/stage axis to `+Y`.
-2. **Elevations from USGS 3DEP Lidar (`.laz` / `.las` / 1 m DEM):**
-   - Download the covering tile from the [USGS National Map](https://apps.nationalmap.gov/downloader/) (1-meter DEM GeoTIFF for ground/bowl terrain, or LPC `.laz` point cloud for grandstand steps, roof eaves, canopy heights, and light towers).
-   - Sample ground/field datum (`Z = 0`), bowl rake slope (rise per tier), canopy height, and surrounding wall/berm heights from the lidar returns.
-3. **Model & document:**
+> **Opt-in & privacy guardrail:** `venue-modeler` has **no built-in LiDAR/geospatial parser** and makes zero network requests by default. Only query public geospatial APIs when the user explicitly provides a venue address or coordinates with no drawings (and avoid sending unannounced NDA site locations to external endpoints without permission).
+
+1. **Footprint from Google Maps / Google Earth / Esri World Imagery:**
+   - Measure the building or stadium footprint, field centerline, seating bowl edges, and press-box/canopy overhangs in Google Maps (Measure Distance), Google Earth Pro (`.kml` / `.kmz` polygons), or Esri World Imagery REST export tiles (free, keyless):
+     ```text
+     https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export?bbox=<west>,<south>,<east>,<north>&bboxSR=4326&imageSR=4326&size=1600,1600&format=png&f=image
+     ```
+   - Establish a local tangent-plane origin in feet at midfield or downstage center and rotate the field/stage axis to `+Y`.
+
+2. **Elevations from USGS 3DEP APIs (Free, Keyless, US-Only):**
+   - **Bare-earth terrain only — Elevation Point Query Service (EPQS):**
+     ```text
+     https://epqs.nationalmap.gov/v1/json?x=<lon>&y=<lat>&wkid=4326&units=Feet&includeDate=true
+     ```
+     *Guardrail:* **EPQS and 1 m DEM GeoTIFFs are bare-earth only** — they strip buildings, bleachers, press boxes, and roofs. Use them for field datum (`Z = 0`), berms, and terrain grades, *never* for structure, grandstand, or canopy heights.
+   - **3D structure / grandstand / canopy heights — The National Map (TNM) Access API:**
+     Search by bounding box (`west,south,east,north`) for raw Lidar Point Cloud (`.laz`) tiles — or 1 m DEM GeoTIFFs for terrain:
+     ```text
+     # Lidar Point Cloud (LPC) — includes buildings, bleachers, canopies, light towers
+     https://tnmaccess.nationalmap.gov/api/v1/products?datasets=Lidar%20Point%20Cloud%20(LPC)&bbox=<west>,<south>,<east>,<north>&prodFormats=LAZ&outputFormat=JSON
+
+     # 1-meter DEM GeoTIFF — bare-earth terrain only
+     https://tnmaccess.nationalmap.gov/api/v1/products?datasets=Digital%20Elevation%20Model%20(DEM)%201%20meter&bbox=<west>,<south>,<east>,<north>&prodFormats=GeoTIFF&outputFormat=JSON
+     ```
+     Manual browser downloads are also available at the [USGS National Map](https://apps.nationalmap.gov/downloader/).
+   - **Reading downloaded `.laz` tiles (ad hoc):** Use `laspy` (with `lazrs` backend) or `pdal` in a one-off script:
+     - Separate ground (`classification == 2`) from buildings/structures (`classification == 6` or `1`).
+     - Always inspect the LAS header CRS and vertical units (**meters** vs. **US survey feet**) before converting to EASE feet.
+     - Note: USGS 3DEP covers the **United States only** and tiles may be several years old.
+
+3. **Model, validate & document vintage:**
    - Simplify the seating bowl into clean planar faceted tiers (`AUDIENCE` faces at tier elevation) and flat canopy/press-box planes.
-   - Validate with `--outdoor` (or closed if modeling an indoor shell from lidar roof heights + known interior clearances) and record the lidar dataset date, datum, and vertical accuracy in `MODEL NOTES.txt`.
+   - Validate with `--outdoor` (or closed if modeling an indoor shell from lidar roof heights + known interior clearances).
+   - Tag lidar-derived dimensions with the scan year (e.g., `[USGS 3DEP 2022]`) and record the dataset vintage, CRS/vertical datum, and vertical accuracy in `MODEL NOTES.txt`, flagging any potential post-scan renovations.
 
 ---
 
