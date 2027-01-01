@@ -769,3 +769,52 @@ def test_translated_room_preserves_volume_and_orientation(tmp_path: Path):
     rep_flip = check_model(flipped)
     assert not rep_flip.passed
     assert rep_flip.inverted_shell
+
+
+def test_outdoor_non_manifold_advisory_ease_reexport_and_empty_bbox(tmp_path: Path, capsys):
+    """Outdoor mode treats non-manifold edges as warnings; EASE re-exports warn; 3DFACE-only bbox_ft is null."""
+    import json
+
+    # 1. Non-manifold edge (exterior parapet rising off wall/roof seam) fails indoor, warns outdoor
+    m = RoomModel(units="ft")
+    o = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(o, z=0.0)
+    m.ceiling(o, z=10.0)
+    m.walls_around(o, z_bottom=0.0, z_top=10.0)
+    m.wall((-10, -10), (10, -10), 10.0, 15.0, layer="PARAPET", normal=(0, 1, 0))
+    p_nm = tmp_path / "nm.dxf"
+    m.save_dxf(p_nm)
+
+    rep_in = check_model(p_nm, outdoor=False)
+    assert not rep_in.passed
+    assert rep_in.non_manifold_edges > 0
+    assert any("non-manifold" in e for e in rep_in.errors)
+
+    rep_out = check_model(p_nm, outdoor=True)
+    assert rep_out.passed, rep_out.errors
+    assert rep_out.non_manifold_edges > 0
+    assert len(rep_out.defects["non_manifold_edges"]) == rep_out.non_manifold_edges
+    assert any("non-manifold" in w and "--outdoor" in w for w in rep_out.warnings)
+
+    # 2. Single-layer EASE 5 re-export warning
+    me = RoomModel(units="ft")
+    me.floor(o, z=0.0, layer="DEFAULT  100% REFLECTIVE")
+    me.ceiling(o, z=10.0, layer="DEFAULT  100% REFLECTIVE")
+    me.walls_around(o, z_bottom=0.0, z_top=10.0, layer="DEFAULT  100% REFLECTIVE")
+    p_ease = tmp_path / "ease_reexport.dxf"
+    me.save_dxf(p_ease)
+    rep_e = check_model(p_ease)
+    assert any("pre-EASE canonical" in w for w in rep_e.warnings)
+
+    # 3. 3DFACE-only DXF -> JSON bbox_ft=null and 'venue-modeler merge' hint
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 1
+    doc.modelspace().add_3dface([(0, 0, 0), (12, 0, 0), (12, 12, 0), (0, 12, 0)])
+    p_3df = tmp_path / "only_3dface.dxf"
+    doc.saveas(str(p_3df))
+    assert check_model_main([str(p_3df), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["bbox_ft"] is None
+    assert any("venue-modeler merge" in e for e in payload["errors"])
+    assert check_model_main([str(p_3df), "--no-preview"]) == 1
+    assert "Extents:    N/A (no polyface surfaces)" in capsys.readouterr().out
