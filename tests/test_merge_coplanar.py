@@ -60,3 +60,57 @@ def test_merge_3dface_box_with_units_origin_and_layer_map(tmp_path: Path):
     assert abs(rep.bbox_ft["x"][1] - 10.0) < 0.05
     assert rep.volume_ft3 is not None
     assert abs(rep.volume_ft3 - (20 * 30 * 12)) < 2.0
+
+
+def test_merge_reports_skipped_degenerate_and_blocks_overwrite(tmp_path: Path, capsys):
+    """Degenerate/invalid facets are counted separately; overwriting input (incl. extensionless/hardlink) is refused."""
+    import os
+    import pytest
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 2  # feet
+    msp = doc.modelspace()
+    msp.add_3dface([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)], dxfattribs={"layer": "FLOOR"})
+    # Degenerate collinear 3DFACE (zero area)
+    msp.add_3dface([(0, 0, 0), (5, 0, 0), (10, 0, 0), (10, 0, 0)], dxfattribs={"layer": "FLOOR"})
+    # Malformed polyface with out-of-range vertex index
+    bad = msp.add_polyface(dxfattribs={"layer": "WALLS"})
+    bad.append_vertices([(0, 0, 0), (10, 0, 0), (10, 10, 0)])
+    bad.vertices.append(
+        bad._new_compound_entity(
+            "VERTEX",
+            dxfattribs={"flags": 128, "location": (0, 0, 0), "vtx0": 1, "vtx1": 2, "vtx2": 99, "vtx3": 0},
+        )
+    )
+    src = tmp_path / "with_degen.dxf"
+    doc.saveas(str(src))
+
+    # Overwrite guards: direct same path, same-stem DWG, extensionless stem, and hard link
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        merge_coplanar(src, src)
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        merge_coplanar(src, src.with_suffix(".dwg"))
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        merge_coplanar(src, tmp_path / "with_degen")
+    hardlink = tmp_path / "alias.dxf"
+    os.link(src, hardlink)
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        merge_coplanar(src, hardlink)
+
+    out = tmp_path / "merged_ok.dxf"
+    stats = merge_coplanar(src, out)
+    err = capsys.readouterr().err
+    assert stats["skipped_degenerate"] == 1
+    assert stats["skipped_invalid"] == 1
+    assert "skipped 1 degenerate" in err
+    assert "skipped 1 invalid" in err
+    assert stats["output_faces"] == 1
+
+    # All-degenerate input reports skipped counts in the ValueError
+    ddoc = ezdxf.new("R2018")
+    ddoc.header["$INSUNITS"] = 2
+    ddoc.modelspace().add_3dface([(0, 0, 0), (5, 0, 0), (10, 0, 0), (10, 0, 0)])
+    all_degen = tmp_path / "all_degen.dxf"
+    ddoc.saveas(str(all_degen))
+    with pytest.raises(ValueError, match="skipped 1 degenerate"):
+        merge_coplanar(all_degen, tmp_path / "should_not_exist.dxf")

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
@@ -120,9 +121,14 @@ def _triangulate_poly_3d(pts: Sequence[Tuple[float, float, float]]) -> List[np.n
         return out
 
 
-def _extract_raw_triangles(doc: ezdxf.document.Drawing) -> List[Tuple[str, np.ndarray]]:
-    """Extract (layer, 3x3_triangle_coords) from 3DFACE, MESH, POLYLINE polyfaces, and INSERT blocks."""
+def _extract_raw_triangles(doc: ezdxf.document.Drawing) -> Tuple[List[Tuple[str, np.ndarray]], int, int]:
+    """Extract (layer, 3x3_triangle_coords) from 3DFACE, MESH, POLYLINE polyfaces, and INSERT blocks.
+
+    Returns ``(triangles, skipped_degenerate_count, skipped_invalid_count)``.
+    """
     tris: List[Tuple[str, np.ndarray]] = []
+    skipped_degen = 0
+    skipped_invalid = 0
 
     for ent in _iter_exploded(doc.modelspace()):
         dxftype = ent.dxftype()
@@ -134,8 +140,12 @@ def _extract_raw_triangles(doc: ezdxf.document.Drawing) -> List[Tuple[str, np.nd
                 (ent.dxf.vtx2.x, ent.dxf.vtx2.y, ent.dxf.vtx2.z),
                 (ent.dxf.vtx3.x, ent.dxf.vtx3.y, ent.dxf.vtx3.z),
             ]
-            for tri in _triangulate_poly_3d(pts):
-                tris.append((layer, tri))
+            extracted = _triangulate_poly_3d(pts)
+            if not extracted:
+                skipped_degen += 1
+            else:
+                for tri in extracted:
+                    tris.append((layer, tri))
         elif dxftype == "POLYLINE" and ent.is_poly_face_mesh:
             verts = []
             recs = []
@@ -153,16 +163,28 @@ def _extract_raw_triangles(doc: ezdxf.document.Drawing) -> List[Tuple[str, np.nd
                     verts.append((float(loc.x), float(loc.y), float(loc.z)))
             for rec in recs:
                 if len(rec) >= 3 and all(0 <= i < len(verts) for i in rec):
-                    for tri in _triangulate_poly_3d([verts[i] for i in rec]):
-                        tris.append((layer, tri))
+                    extracted = _triangulate_poly_3d([verts[i] for i in rec])
+                    if not extracted:
+                        skipped_degen += 1
+                    else:
+                        for tri in extracted:
+                            tris.append((layer, tri))
+                else:
+                    skipped_invalid += 1
         elif dxftype == "MESH":
             verts = [(float(v[0]), float(v[1]), float(v[2])) for v in ent.vertices]
             for face_idx in ent.faces:
                 if len(face_idx) >= 3 and all(0 <= i < len(verts) for i in face_idx):
-                    for tri in _triangulate_poly_3d([verts[i] for i in face_idx]):
-                        tris.append((layer, tri))
+                    extracted = _triangulate_poly_3d([verts[i] for i in face_idx])
+                    if not extracted:
+                        skipped_degen += 1
+                    else:
+                        for tri in extracted:
+                            tris.append((layer, tri))
+                else:
+                    skipped_invalid += 1
 
-    return tris
+    return tris, skipped_degen, skipped_invalid
 
 
 def _transform_tris(
@@ -200,6 +222,28 @@ def merge_coplanar(
 ) -> Dict[str, object]:
     """Merge coplanar triangles in `input_path` and save a clean EASE model to `output_path`."""
     src = Path(input_path)
+    out_p = Path(output_path)
+    suffix_l = out_p.suffix.lower()
+    if suffix_l == ".dxf":
+        derived_targets = [out_p]
+    elif suffix_l == ".dwg":
+        derived_targets = [out_p.with_suffix(".dxf"), out_p]
+    else:
+        derived_targets = [Path(f"{out_p}.dxf"), Path(f"{out_p}.dwg")]
+
+    src_resolved = src.resolve()
+    for target in derived_targets:
+        same = False
+        if src.exists() and target.exists():
+            try:
+                same = os.path.samefile(src, target)
+            except OSError:
+                same = False
+        if same or target.resolve() == src_resolved:
+            raise ValueError(
+                f"Refusing to overwrite input file {src} (derived output {target}); choose a different output path."
+            )
+
     tmp_ctx = None
     try:
         if src.suffix.lower() == ".dwg":
@@ -221,9 +265,12 @@ def merge_coplanar(
                 in_units = INSUNITS_TO_UNIT[ins]
         scale_to_in = UNIT_TO_INCHES[in_units.lower()]
 
-        raw_tris = _extract_raw_triangles(doc)
+        raw_tris, skipped_degenerate, skipped_invalid = _extract_raw_triangles(doc)
         if not raw_tris:
-            raise ValueError(f"No 3DFACE, MESH, or POLYLINE polyface geometry found in {src}")
+            extra = ""
+            if skipped_degenerate or skipped_invalid:
+                extra = f" (skipped {skipped_degenerate} degenerate, {skipped_invalid} invalid face record(s))"
+            raise ValueError(f"No usable 3DFACE, MESH, or POLYLINE polyface geometry found in {src}{extra}")
 
         lmap = {k.upper(): v.upper() for k, v in (layer_map or {}).items()}
         mapped_tris = [(lmap.get(layer.upper(), layer.upper()), tri) for layer, tri in raw_tris]
@@ -240,6 +287,7 @@ def merge_coplanar(
             cross = np.cross(tri[1] - tri[0], tri[2] - tri[0])
             area = 0.5 * float(np.linalg.norm(cross))
             if area < 1e-6:
+                skipped_degenerate += 1
                 continue
             n = cross / (2.0 * area)
 
@@ -330,9 +378,22 @@ def merge_coplanar(
 
                 model.faces.append(Face(outer=outer_3d, layer=cl["layer"], holes=holes_3d))
 
+        if skipped_degenerate > 0:
+            print(
+                f"[merge_coplanar] NOTE: skipped {skipped_degenerate} degenerate/zero-area triangle(s).",
+                file=sys.stderr,
+            )
+        if skipped_invalid > 0:
+            print(
+                f"[merge_coplanar] NOTE: skipped {skipped_invalid} invalid/out-of-range face record(s).",
+                file=sys.stderr,
+            )
+
         dxf_out, dwg_out = model.save(output_path, weld=True, require_dwg=require_dwg)
         return {
             "input_triangles": len(raw_tris),
+            "skipped_degenerate": skipped_degenerate,
+            "skipped_invalid": skipped_invalid,
             "output_faces": len(model.faces),
             "plane_clusters": len(clusters),
             "dxf_path": str(dxf_out),
