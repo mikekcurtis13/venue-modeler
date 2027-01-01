@@ -268,22 +268,31 @@ def read_xld(path: Union[str, Path]) -> List[Speaker]:
         if not label and not model:
             return
 
-        pos_vals = [v.strip() for v in block.get("position", ["0", "0", "0"]) if v.strip() != ""]
-        if len(pos_vals) < 3:
+        def _trim_trailing_empty(vals: Sequence[str]) -> List[str]:
+            trimmed = [v.strip() for v in vals]
+            while trimmed and trimmed[-1] == "":
+                trimmed.pop()
+            return trimmed
+
+        pos_vals = _trim_trailing_empty(block.get("position", ["0", "0", "0"]))
+        if len(pos_vals) < 3 or any(v == "" for v in pos_vals[:3]):
             raise ValueError(f"Speaker '{label or '?'}': Position requires 3 coordinates, got {pos_vals!r}.")
         x_m = float(pos_vals[0]) * unit_scale_m
         y_m = float(pos_vals[1]) * unit_scale_m
         z_m = float(pos_vals[2]) * unit_scale_m
 
-        ang_vals = [v.strip() for v in block.get("ver/hor/rot", ["0", "0", "0"]) if v.strip() != ""]
-        if len(ang_vals) < 2:
+        raw_ang = block.get("ver/hor/rot", ["0", "0", "0"])
+        ang_vals = _trim_trailing_empty(raw_ang)
+        if len(ang_vals) < 2 and len([v.strip() for v in raw_ang]) < 2:
             raise ValueError(f"Speaker '{label or '?'}': Ver/Hor/Rot requires at least 2 angles, got {ang_vals!r}.")
-        ver = float(ang_vals[0])
-        hor = float(ang_vals[1])
-        rot = float(ang_vals[2]) if len(ang_vals) > 2 else 0.0
+        ver = float(ang_vals[0]) if len(ang_vals) > 0 and ang_vals[0] != "" else 0.0
+        hor = float(ang_vals[1]) if len(ang_vals) > 1 and ang_vals[1] != "" else 0.0
+        rot = float(ang_vals[2]) if len(ang_vals) > 2 and ang_vals[2] != "" else 0.0
 
-        da_vals = [v.strip() for v in block.get("delay/align", ["0", "0"]) if v.strip() != ""]
-        delay_ms = (float(da_vals[0]) if da_vals else 0.0) + (float(da_vals[1]) / 1000.0 if len(da_vals) > 1 else 0.0)
+        da_vals = _trim_trailing_empty(block.get("delay/align", ["0", "0"]))
+        delay_part = float(da_vals[0]) if len(da_vals) > 0 and da_vals[0] != "" else 0.0
+        align_part = float(da_vals[1]) / 1000.0 if len(da_vals) > 1 and da_vals[1] != "" else 0.0
+        delay_ms = delay_part + align_part
 
         db_vals = block.get("db 1m")
         if db_vals:

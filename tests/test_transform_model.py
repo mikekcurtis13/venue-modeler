@@ -34,6 +34,11 @@ def test_reverse_face_record_preserves_hidden_edge_visibility():
 
     # Repeated-vertex triangular record [1, 2, 3, 3] deduplicates cleanly
     assert _reverse_face_record([1, 2, 3, 3]) == [3, 2, 1]
+    # Closing-edge sign preserved on slot 3, degenerate slot 2 ignored, non-trailing repeats handled
+    assert _reverse_face_record([1, 2, 3, -3]) == [3, 2, -1]
+    assert _reverse_face_record([1, 2, -3, 3]) == [3, 2, 1]
+    assert _reverse_face_record([1, 2, 3, 1]) == [3, 2, 1]
+    assert _reverse_face_record([1, 1, 2, 3]) == [3, 2, 1]
 
 
 def test_origin_translate_and_presets_preserve_topology_and_qa(tmp_path: Path):
@@ -232,5 +237,89 @@ def test_transform_cli_error_handling(tmp_path: Path):
     assert transform_main([str(src), str(out), "--origin", "1,2,3", "--translate", "1,2,3"]) == 1
     # Missing input file fails cleanly
     assert transform_main([str(tmp_path / "missing.dxf"), str(out)]) == 1
-    # Missing .xld file fails cleanly
+    # Missing .xld file fails cleanly AND writes zero output files
     assert transform_main([str(src), str(out), "--xld", str(tmp_path / "missing.xld")]) == 1
+    assert not out.exists()
+
+    # Refusing to overwrite input model (direct or same-stem DWG)
+    assert transform_main([str(src), str(src)]) == 1
+    assert transform_main([str(src), str(src.with_suffix(".dwg"))]) == 1
+
+
+def test_transform_3dface_bit3_large_coords_r2018_presets_and_mixed_entities(tmp_path: Path):
+    """Cover 3DFACE bit-3 closing edge, large-coord quad preservation, R2010->R2018, presets, and mixed rejection."""
+    # 1. Triangular 3DFACE with invisible=8 (closing edge p2->p0), plus 1|8 and 2|8
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 1
+    msp = doc.modelspace()
+    msp.add_3dface([(0, 0, 0), (10, 0, 0), (0, 10, 0), (0, 10, 0)], dxfattribs={"layer": "WALLS", "invisible": 8})
+    msp.add_3dface([(20, 0, 0), (30, 0, 0), (20, 10, 0), (20, 10, 0)], dxfattribs={"layer": "WALLS", "invisible": 1 | 8})
+    msp.add_3dface([(40, 0, 0), (50, 0, 0), (40, 10, 0), (40, 10, 0)], dxfattribs={"layer": "WALLS", "invisible": 2 | 8})
+    tri_src = tmp_path / "tri_r2010.dxf"
+    doc.saveas(str(tri_src))
+
+    tri_out = tmp_path / "tri_mir.dxf"
+    transform_model(tri_src, tri_out, mirror_x=True)
+    reloaded = ezdxf.readfile(str(tri_out))
+    assert reloaded.dxfversion == "AC1032"  # upgraded R2010 -> R2018
+    flags = [int(e.dxf.get("invisible", 0)) for e in reloaded.modelspace()]
+    # bit 0 (1) and bit 1 (2) swap; bit 3 (8) stays bit 3 (8)
+    assert flags == [8, 2 | 8, 1 | 8]
+
+    # Double mirror restores original flags
+    tri_out2 = tmp_path / "tri_mir2.dxf"
+    transform_model(tri_out, tri_out2, mirror_x=True)
+    flags2 = [int(e.dxf.get("invisible", 0)) for e in ezdxf.readfile(str(tri_out2)).modelspace()]
+    assert flags2 == [8, 1 | 8, 2 | 8]
+
+    # 2. Large-coordinate 1-inch-wide quad at X=1,000,000 in must not collapse under mirror_x
+    qdoc = ezdxf.new("R2018")
+    qdoc.header["$INSUNITS"] = 1
+    x0 = 1_000_000.0
+    qdoc.modelspace().add_3dface(
+        [(x0, 0, 0), (x0 + 1.0, 0, 0), (x0 + 1.0, 10.0, 0), (x0, 10.0, 0)],
+        dxfattribs={"layer": "FLOOR"},
+    )
+    qsrc = tmp_path / "large_quad.dxf"
+    qdoc.saveas(str(qsrc))
+    qout = tmp_path / "large_quad_mir.dxf"
+    transform_model(qsrc, qout, mirror_x=True)
+    qf = next(iter(ezdxf.readfile(str(qout)).modelspace()))
+    assert not qf.dxf.vtx2.isclose(qf.dxf.vtx3, abs_tol=1e-6)
+    p0 = np.array([qf.dxf.vtx0.x, qf.dxf.vtx0.y, qf.dxf.vtx0.z])
+    p1 = np.array([qf.dxf.vtx1.x, qf.dxf.vtx1.y, qf.dxf.vtx1.z])
+    p2 = np.array([qf.dxf.vtx2.x, qf.dxf.vtx2.y, qf.dxf.vtx2.z])
+    p3 = np.array([qf.dxf.vtx3.x, qf.dxf.vtx3.y, qf.dxf.vtx3.z])
+    area = 0.5 * (np.linalg.norm(np.cross(p1 - p0, p2 - p0)) + np.linalg.norm(np.cross(p2 - p0, p3 - p0)))
+    assert abs(area - 10.0) < 1e-4
+
+    # 3. Mixed-entity model rejected cleanly
+    mdoc = ezdxf.new("R2018")
+    mdoc.header["$INSUNITS"] = 2
+    pf = mdoc.modelspace().add_polyface(dxfattribs={"layer": "FLOOR"})
+    pf.append_face([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)])
+    mdoc.modelspace().add_line((0, 0, 0), (10, 0, 0))
+    msrc = tmp_path / "mixed.dxf"
+    mdoc.saveas(str(msrc))
+    with pytest.raises(ValueError, match="unsupported non-mesh entities"):
+        transform_model(msrc, tmp_path / "mixed_out.dxf")
+
+    # 4. Offset stage (downstage-center uses stage midpoint X) & pit below FLOOR (min-z uses global min Z)
+    pdoc = ezdxf.new("R2018")
+    pdoc.header["$INSUNITS"] = 2  # feet
+    pf_floor = pdoc.modelspace().add_polyface(dxfattribs={"layer": "FLOOR"})
+    pf_floor.append_face([(-30, -20, 0), (30, -20, 0), (30, 20, 0), (-30, 20, 0)])
+    pf_stage = pdoc.modelspace().add_polyface(dxfattribs={"layer": "STAGE"})
+    pf_stage.append_face([(0, 10, 3), (20, 10, 3), (20, 20, 3), (0, 20, 3)])
+    pf_pit = pdoc.modelspace().add_polyface(dxfattribs={"layer": "PIT"})
+    pf_pit.append_face([(-5, 0, -6), (5, 0, -6), (5, 8, -6), (-5, 8, -6)])
+    psrc = tmp_path / "offset_pit.dxf"
+    pdoc.saveas(str(psrc))
+
+    ds_stats = transform_model(psrc, tmp_path / "ds_out.dxf", origin_preset="downstage-center")
+    # Stage X spans [0, 20] ft -> midpoint X = 10 ft -> shift_ft[0] = -10 ft
+    assert abs(ds_stats["shift_ft"][0] - (-10.0)) < 1e-4
+
+    mz_stats = transform_model(psrc, tmp_path / "mz_out.dxf", origin_preset="min-z")
+    # Orchestra pit min Z is -6 ft -> shift_ft[2] = +6 ft
+    assert abs(mz_stats["shift_ft"][2] - 6.0) < 1e-4
