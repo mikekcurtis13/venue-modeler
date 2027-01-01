@@ -1165,6 +1165,11 @@ def _export_focus3(
 
     audience_faces = [] if exclude_audience else [f for f in faces if f.is_audience]
     structural_faces = [f for f in faces if not f.is_audience]
+    if not audience_faces and not exclude_audience:
+        print(
+            "[export_model] NOTE: no AUDIENCE* layers found in model; Focus 3 worksheet has 0 zones.",
+            file=sys.stderr,
+        )
 
     def _xform_face_pts(face: ExtractedFace) -> np.ndarray:
         z_off = audience_offset_in if face.is_audience else 0.0
@@ -1658,6 +1663,15 @@ def export_for_target(
         raise ValueError(
             f"Expected canonical EASE 5 input in inches ($INSUNITS=1), got $INSUNITS={insunits}."
         )
+
+    if faces:
+        norm_layers = {" ".join(f.layer.upper().split()) for f in faces}
+        if norm_layers == {"DEFAULT 100% REFLECTIVE"}:
+            print(
+                "[export_model] WARNING: all faces are on EASE's collapsed 'DEFAULT  100% REFLECTIVE' layer "
+                "(likely an EASE 5 re-export); export from the pre-EASE canonical DXF/DWG to preserve acoustic layers.",
+                file=sys.stderr,
+            )
 
     cfg = load_config(start_dir=src.parent)
     if spec.canonical == "ease5":
