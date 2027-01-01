@@ -523,3 +523,22 @@ def test_focus3_rotation_invariance_and_tier_gap_splitting(tmp_path: Path):
         rows = list(csv.DictReader(csv_p.open(encoding="utf-8")))
         assert len(rows) == 2, f"Expected 2 zones split across 20 ft aisle ({unit}), got {rows}"
 
+
+def test_export_warns_on_ease_reexport_and_notes_missing_audience(tmp_path: Path, capsys):
+    """Single-layer EASE re-exports emit a warning; Focus 3 without AUDIENCE* emits a note."""
+    m = RoomModel(units="ft")
+    o = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(o, z=0.0, layer="DEFAULT  100% REFLECTIVE")
+    m.ceiling(o, z=12.0, layer="DEFAULT  100% REFLECTIVE")
+    m.walls_around(o, z_bottom=0.0, z_top=12.0, layer="DEFAULT  100% REFLECTIVE")
+    src = tmp_path / "ease_reexport.dxf"
+    m.save_dxf(src)
+
+    export_for_target(src, "fulcrum", out_dir=tmp_path / "exp_f")
+    err1 = capsys.readouterr().err
+    assert "pre-EASE canonical" in err1
+
+    export_for_target(src, "ease-focus-3", out_dir=tmp_path / "exp_f3")
+    err2 = capsys.readouterr().err
+    assert "no AUDIENCE* layers found" in err2
+
