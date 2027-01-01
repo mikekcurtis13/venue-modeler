@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import glob
+import http.client
 import json
 import math
 import os
@@ -944,6 +945,8 @@ def _convert_via_remote_oda(
         ) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Remote ODA converter unreachable at {safe_host}: {exc.reason}") from exc
+    except (http.client.HTTPException, OSError) as exc:
+        raise RuntimeError(f"Remote ODA converter read failed at {safe_host}: {exc}") from exc
 
     if len(body) > max_response_bytes:
         raise RuntimeError(

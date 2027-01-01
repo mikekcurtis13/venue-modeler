@@ -395,7 +395,25 @@ def test_remote_oda_rejects_truncated_response_and_preserves_existing_dwg(tmp_pa
     def _serve_once():
         conn, _ = srv.accept()
         try:
-            conn.recv(4096)
+            # Drain full HTTP request headers and body so closing sends TCP FIN, not RST, on Linux.
+            req_buf = b""
+            while b"\r\n\r\n" not in req_buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                req_buf += chunk
+            if b"\r\n\r\n" in req_buf:
+                hdr_bytes, body_so_far = req_buf.split(b"\r\n\r\n", 1)
+                cl = 0
+                for line in hdr_bytes.decode("latin-1").split("\r\n")[1:]:
+                    if line.lower().startswith("content-length:"):
+                        cl = int(line.split(":", 1)[1].strip())
+                        break
+                while len(body_so_far) < cl:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    body_so_far += chunk
             resp = (
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Type: application/octet-stream\r\n"
@@ -404,6 +422,10 @@ def test_remote_oda_rejects_truncated_response_and_preserves_existing_dwg(tmp_pa
                 b"AC1032"
             )
             conn.sendall(resp)
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
         finally:
             conn.close()
             srv.close()
