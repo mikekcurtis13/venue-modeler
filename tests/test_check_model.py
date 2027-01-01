@@ -818,3 +818,76 @@ def test_outdoor_non_manifold_advisory_ease_reexport_and_empty_bbox(tmp_path: Pa
     assert any("venue-modeler merge" in e for e in payload["errors"])
     assert check_model_main([str(p_3df), "--no-preview"]) == 1
     assert "Extents:    N/A (no polyface surfaces)" in capsys.readouterr().out
+
+
+def test_check_overwrite_guards_stale_preview_corrupt_dxf_and_viewer_touch(tmp_path: Path, capsys):
+    """Guard against overwriting inputs, stale previews on 0-face FAIL, corrupt DXF tracebacks, and verify viewer touch/framing."""
+    import shutil
+    import subprocess
+    import re
+    from viewer_html import render_html_viewer, main as viewer_main
+
+    m = RoomModel(units="ft")
+    o = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(o, z=0.0)
+    m.ceiling(o, z=12.0)
+    m.walls_around(o, z_bottom=0.0, z_top=12.0)
+    room_dxf = tmp_path / "room.dxf"
+    m.save_dxf(room_dxf)
+    orig_bytes = room_dxf.read_bytes()
+
+    # Overwrite guards
+    assert check_model_main([str(room_dxf), "--html", str(room_dxf), "--no-preview"]) == 1
+    assert "Refusing to overwrite" in capsys.readouterr().err
+    assert room_dxf.read_bytes() == orig_bytes
+
+    same_out = tmp_path / "out.png"
+    assert check_model_main([str(room_dxf), "--preview", str(same_out), "--html", str(same_out)]) == 1
+    assert "same path" in capsys.readouterr().err
+
+    # Stale preview/HTML files must NOT be printed on a 0-face FAIL run
+    stale_png = tmp_path / "empty_preview.png"
+    stale_html = tmp_path / "empty_viewer.html"
+    stale_png.write_bytes(b"stale")
+    stale_html.write_text("stale", encoding="utf-8")
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 1
+    doc.modelspace().add_3dface([(0, 0, 0), (12, 0, 0), (12, 12, 0), (0, 12, 0)])
+    empty_dxf = tmp_path / "empty.dxf"
+    doc.saveas(str(empty_dxf))
+    assert check_model_main([str(empty_dxf)]) == 1
+    out_txt = capsys.readouterr().out
+    assert "Preview:" not in out_txt
+    assert "HTML view:" not in out_txt
+
+    # Corrupt DXF exits 1 cleanly without traceback
+    bad_dxf = tmp_path / "corrupt.dxf"
+    bad_dxf.write_text("NOT A VALID DXF FILE", encoding="utf-8")
+    assert check_model_main([str(bad_dxf), "--no-preview"]) == 1
+    assert "ERROR:" in capsys.readouterr().err
+
+    # Viewer HTML includes touch controls, Pointer Events, aspect-aware framing, dblclick guard, and valid JS
+    html_out = tmp_path / "room_viewer.html"
+    rep = check_model(room_dxf, preview_path=tmp_path / "room_preview.png", html_path=html_out)
+    assert rep.passed
+    html_text = html_out.read_text(encoding="utf-8")
+    assert "touch-action: none" in html_text
+    assert 'addEventListener("pointerdown"' in html_text
+    assert "aspectScale" in html_text
+    assert "if (!measureMode) setPreset" in html_text
+    node = shutil.which("node")
+    if node:
+        scripts = re.findall(r"<script(?![^>]*application/json)[^>]*>(.*?)</script>", html_text, re.DOTALL)
+        assert scripts
+        js_file = tmp_path / "viewer_touch.js"
+        js_file.write_text(scripts[0], encoding="utf-8")
+        res = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"Viewer JS syntax error:\n{res.stderr}"
+
+    # Positional argument accepted by viewer CLI (and conflicting --serve rejected)
+    import pytest
+    with pytest.raises(SystemExit):
+        viewer_main([str(html_out), "--serve", str(stale_html)])
+    assert viewer_main([str(tmp_path / "nonexistent_viewer.html")]) == 1
+    assert "ERROR:" in capsys.readouterr().err
+

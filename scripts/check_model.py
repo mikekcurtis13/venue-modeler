@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import zlib
 from collections import Counter, defaultdict
@@ -1414,6 +1415,44 @@ def _plot_defect_edges(
         )
 
 
+def _paths_same(a: Path, b: Path) -> bool:
+    """Return True if two paths refer to the same file on disk or resolve identically."""
+    try:
+        if a.exists() and b.exists():
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a == b
+
+
+def _poly_to_mpl_path(poly: Polygon):
+    from matplotlib.path import Path as MplPath
+
+    def _ring_path(coords):
+        pts = list(coords)
+        if len(pts) < 4:
+            return None
+        codes = [MplPath.MOVETO] + [MplPath.LINETO] * (len(pts) - 2) + [MplPath.CLOSEPOLY]
+        return MplPath(pts, codes)
+
+    parts = []
+    ext = _ring_path(poly.exterior.coords)
+    if ext is not None:
+        parts.append(ext)
+    for interior in poly.interiors:
+        hole = _ring_path(interior.coords)
+        if hole is not None:
+            parts.append(hole)
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    return MplPath.make_compound_path(*parts)
+
+
 def render_preview(
     faces: Sequence[ExtractedFace],
     out_path: Path,
@@ -1426,7 +1465,8 @@ def render_preview(
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    from matplotlib.patches import PathPatch
+    from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig = plt.figure(figsize=(14, 10), dpi=140)
@@ -1448,27 +1488,69 @@ def render_preview(
             legend_handles[f.layer] = plt.Rectangle((0, 0), 1, 1, facecolor=col, edgecolor="#333333", alpha=0.75)
 
         tris_3d = []
+        plan_tris = []
         for i0, i1, i2 in f.triangles:
             tri = [pts_ft[i0], pts_ft[i1], pts_ft[i2]]
             tris_3d.append(tri)
             if f.layer in ("FLOOR", "STAGE", "BALCONY") or f.is_audience:
-                ax_plan.fill(
-                    [p[0] for p in tri],
-                    [p[1] for p in tri],
-                    color=col,
-                    alpha=0.35 if not f.is_audience else 0.55,
-                    linewidth=0,
-                )
+                p2 = [(float(p[0]), float(p[1])) for p in tri]
+                plan_tris.append(p2)
 
+        if plan_tris:
+            fill_alpha = 0.35 if not f.is_audience else 0.55
+            drew_dissolved = False
+            try:
+                polys_2d = []
+                for p2 in plan_tris:
+                    pg = Polygon(p2)
+                    if pg.is_valid and pg.area > 1e-8:
+                        polys_2d.append(pg)
+                if polys_2d:
+                    dissolved = unary_union(polys_2d)
+                    if isinstance(dissolved, Polygon):
+                        geoms = [dissolved]
+                    elif hasattr(dissolved, "geoms"):
+                        geoms = [g for g in dissolved.geoms if isinstance(g, Polygon) and g.area > 1e-8]
+                    else:
+                        geoms = []
+                    for pg in geoms:
+                        mp = _poly_to_mpl_path(pg)
+                        if mp is not None:
+                            ax_plan.add_patch(
+                                PathPatch(mp, facecolor=col, edgecolor="none", alpha=fill_alpha, linewidth=0)
+                            )
+                            drew_dissolved = True
+            except Exception:
+                drew_dissolved = False
+            if not drew_dissolved:
+                for p2 in plan_tris:
+                    ax_plan.fill(
+                        [p[0] for p in p2],
+                        [p[1] for p in p2],
+                        color=col,
+                        alpha=fill_alpha,
+                        edgecolor="none",
+                        linewidth=0,
+                        antialiased=False,
+                    )
+
+        boundary_segs_3d = []
         for i0, i1 in f.boundary_edges:
             a, b = pts_ft[i0], pts_ft[i1]
             lw = 1.2 if not f.is_audience else 1.5
             ax_plan.plot([a[0], b[0]], [a[1], b[1]], color=col, linewidth=lw)
             ax_front.plot([a[0], b[0]], [a[2], b[2]], color=col, linewidth=lw)
             ax_side.plot([a[1], b[1]], [a[2], b[2]], color=col, linewidth=lw)
+            if float(np.linalg.norm(b - a)) > 1e-6:
+                boundary_segs_3d.append([a, b])
 
-        poly3d = Poly3DCollection(tris_3d, facecolors=col, edgecolors="#222222", linewidths=0.25, alpha=alpha)
+        poly3d = Poly3DCollection(tris_3d, facecolors=col, edgecolors="none", linewidths=0.0, alpha=alpha)
         ax_3d.add_collection3d(poly3d)
+        if boundary_segs_3d:
+            edge_col = "#991b1b" if f.is_audience else "#1e293b"
+            ax_3d.add_collection3d(
+                Line3DCollection(boundary_segs_3d, colors=edge_col, linewidths=0.75, alpha=0.85)
+            )
 
     if defects:
         overlay_zorder = len(faces) + 100
@@ -1815,20 +1897,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             html_out = model_path.with_name(model_path.stem + "_viewer.html")
 
-    report = check_model(
-        model_path,
-        outdoor=args.outdoor,
-        preview_path=preview,
-        html_path=html_out,
-        expected_dims=expected_dims or None,
-        expect_tol_ft=args.expect_tol,
-        display_units=args.units,
-    )
-    diff_result: Optional[Dict[str, Any]] = None
+    # Guard against overwriting input/baseline models or colliding preview/HTML outputs
+    inputs: List[Tuple[str, Path]] = [("input model", model_path)]
     if baseline_path is not None:
-        # Expectations apply to the current revision only, never baseline
-        baseline_report = check_model(baseline_path, outdoor=args.outdoor, preview_path=None, html_path=None)
-        diff_result = diff_models(baseline_report, report)
+        inputs.append(("baseline model", baseline_path))
+    outputs: List[Tuple[str, Path]] = []
+    if preview is not None:
+        outputs.append(("--preview", preview))
+    if html_out is not None:
+        outputs.append(("--html", html_out))
+    for out_lbl, out_p in outputs:
+        for in_lbl, in_p in inputs:
+            if _paths_same(out_p, in_p):
+                print(
+                    f"ERROR: Refusing to overwrite {in_lbl} '{in_p}' with {out_lbl} output '{out_p}'.",
+                    file=sys.stderr,
+                )
+                return 1
+    if preview is not None and html_out is not None and _paths_same(preview, html_out):
+        print(
+            f"ERROR: --preview and --html cannot write to the same path '{preview}'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        report = check_model(
+            model_path,
+            outdoor=args.outdoor,
+            preview_path=preview,
+            html_path=html_out,
+            expected_dims=expected_dims or None,
+            expect_tol_ft=args.expect_tol,
+            display_units=args.units,
+        )
+        diff_result: Optional[Dict[str, Any]] = None
+        if baseline_path is not None:
+            # Expectations apply to the current revision only, never baseline
+            baseline_report = check_model(baseline_path, outdoor=args.outdoor, preview_path=None, html_path=None)
+            diff_result = diff_models(baseline_report, report)
+    except (OSError, ValueError, RuntimeError, ezdxf.DXFError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if args.json:
         payload: Dict[str, Any] = {
@@ -1865,9 +1975,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _print_report(report)
         if diff_result is not None:
             _print_diff(diff_result)
-        if preview is not None and preview.is_file():
+        if preview is not None and report.face_count > 0 and preview.is_file():
             print(f"Preview:    {preview}")
-        if html_out is not None and html_out.is_file():
+        if html_out is not None and report.face_count > 0 and html_out.is_file():
             print(f"HTML view:  {html_out}")
 
     return 0 if report.passed else 1

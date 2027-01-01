@@ -730,44 +730,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_cal.add_argument("--span-ft", type=float, default=100.0, help="Room span in feet for error projection (default 100)")
 
     args = parser.parse_args(argv)
-    if args.cmd == "index":
-        return cmd_index(
-            Path(args.pdf),
-            Path(args.thumbs) if args.thumbs else None,
-            pages_spec=args.pages,
-            contact_sheet=Path(args.contact_sheet) if args.contact_sheet else None,
-            title_block=args.title_block,
-            cols=args.cols,
-            max_per_sheet=args.max_per_sheet,
-            tile_dpi=args.tile_dpi,
-        )
-    if args.cmd == "render":
-        return cmd_render(
-            Path(args.pdf),
-            args.page,
-            Path(args.output),
-            args.scale_in_per_ft,
-            args.dpi,
-            args.grid_ft,
-            crop_str=args.crop,
-            crop_norm_str=args.crop_norm,
-        )
-    if args.cmd == "vectors":
-        return cmd_vectors(Path(args.pdf), args.page, args.scale_in_per_ft, args.min_len_ft)
-    if args.cmd == "text":
-        return cmd_text(Path(args.pdf), args.page, args.scale_in_per_ft, args.pattern)
-    if args.cmd == "calibrate":
-        return cmd_calibrate(
-            args.pdf_pts,
-            args.known_ft,
-            x_pts=args.x_pts,
-            x_ft=args.x_ft,
-            y_pts=args.y_pts,
-            y_ft=args.y_ft,
-            nominal_in_per_ft=args.nominal_in_per_ft,
-            skew_deg=args.skew_deg,
-            span_ft=args.span_ft,
-        )
+    try:
+        if args.cmd == "index":
+            return cmd_index(
+                Path(args.pdf),
+                Path(args.thumbs) if args.thumbs else None,
+                pages_spec=args.pages,
+                contact_sheet=Path(args.contact_sheet) if args.contact_sheet else None,
+                title_block=args.title_block,
+                cols=args.cols,
+                max_per_sheet=args.max_per_sheet,
+                tile_dpi=args.tile_dpi,
+            )
+        if args.cmd == "render":
+            return cmd_render(
+                Path(args.pdf),
+                args.page,
+                Path(args.output),
+                args.scale_in_per_ft,
+                args.dpi,
+                args.grid_ft,
+                crop_str=args.crop,
+                crop_norm_str=args.crop_norm,
+            )
+        if args.cmd == "vectors":
+            return cmd_vectors(Path(args.pdf), args.page, args.scale_in_per_ft, args.min_len_ft)
+        if args.cmd == "text":
+            return cmd_text(Path(args.pdf), args.page, args.scale_in_per_ft, args.pattern)
+        if args.cmd == "calibrate":
+            return cmd_calibrate(
+                args.pdf_pts,
+                args.known_ft,
+                x_pts=args.x_pts,
+                x_ft=args.x_ft,
+                y_pts=args.y_pts,
+                y_ft=args.y_ft,
+                nominal_in_per_ft=args.nominal_in_per_ft,
+                skew_deg=args.skew_deg,
+                span_ft=args.span_ft,
+            )
+    except Exception as exc:
+        handled: Tuple[type, ...] = (OSError, ValueError, RuntimeError)
+        try:
+            import fitz
+
+            if hasattr(fitz, "FileDataError"):
+                handled = handled + (fitz.FileDataError,)
+        except ImportError:
+            pass
+        if isinstance(exc, handled):
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        raise
     return 1
 
 

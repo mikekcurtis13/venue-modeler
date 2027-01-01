@@ -531,4 +531,46 @@ def test_cli_dispatcher_and_no_sys_path_side_effects(tmp_path: Path, capsys):
         )
 
 
+def test_angular_dim_obj_up_axis_y_overwrite_and_cli_error_wrapping(tmp_path: Path, capsys):
+    """Angular dimensions format as degrees; OBJ --up-axis y rotates Z-up; CLI catches DXFError cleanly."""
+    from cli import main as cli_main
+    from skp_to_dxf import convert_obj_to_dxf, main as skp_main
+
+    # Angular dimension (dimtype=2) in inch drawing must format in degrees, not feet
+    doc = ezdxf.new("R2018")
+    msp = doc.modelspace()
+    ang = msp.add_angular_dim_2l(
+        base=(50, 50),
+        line1=((0, 0), (100, 0)),
+        line2=((0, 0), (0, 100)),
+    )
+    ang.render()
+    fmt = _format_dimension_text(ang.dimension, scale_ft=1.0 / 12.0)
+    assert "90.0°" in fmt
+    assert "ft" not in fmt
+
+    # OBJ --up-axis y maps (x, y, z) -> (x, -z, y)
+    obj = tmp_path / "yup.obj"
+    obj.write_text(
+        "o WALL\nv 0 0 0\nv 10 0 0\nv 0 20 0\nf 1 2 3\n",
+        encoding="utf-8",
+    )
+    out_dxf = tmp_path / "yup.dxf"
+    assert convert_obj_to_dxf(obj, out_dxf, scale_to_in=1.0, up_axis="y") == 1
+    face = next(iter(ezdxf.readfile(str(out_dxf)).modelspace()))
+    pts = [tuple(round(v, 3) for v in (p.x, p.y, p.z)) for p in (face.dxf.vtx0, face.dxf.vtx1, face.dxf.vtx2)]
+    assert pts == [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 0.0, 20.0)]
+
+    # skp_to_dxf refuses to overwrite its input
+    assert skp_main([str(obj), str(obj)]) == 1
+    assert "Refusing to overwrite" in capsys.readouterr().err
+
+    # CLI wrapper catches corrupt DXF cleanly with exit 1 and no traceback
+    bad_dxf = tmp_path / "bad.dxf"
+    bad_dxf.write_text("NOT DXF", encoding="utf-8")
+    assert cli_main(["inspect", "survey", str(bad_dxf)]) == 1
+    assert "ERROR:" in capsys.readouterr().err
+
+
+
 

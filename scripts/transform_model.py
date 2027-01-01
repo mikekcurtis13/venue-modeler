@@ -259,6 +259,18 @@ def transform_speakers(
     return out
 
 
+def _paths_same(a: Path, b: Path) -> bool:
+    try:
+        if a.exists() and b.exists():
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a == b
+
+
 def transform_model(
     input_path: Union[str, Path],
     output_path: Union[str, Path],
@@ -310,12 +322,6 @@ def transform_model(
     want_dwg = out_p.suffix.lower() == ".dwg"
     dxf_out = out_p.with_suffix(".dxf") if want_dwg else (out_p if out_p.suffix.lower() == ".dxf" else Path(f"{out_p}.dxf"))
 
-    src_resolved = src.resolve()
-    if dxf_out.resolve() == src_resolved or (want_dwg and out_p.resolve() == src_resolved):
-        raise ValueError(
-            f"Refusing to overwrite input model {src}; choose a different output path."
-        )
-
     x_src: Optional[Path] = None
     x_dst: Optional[Path] = None
     spks_in: Optional[List[Speaker]] = None
@@ -327,11 +333,32 @@ def transform_model(
             x_dst = Path(xld_out)
         else:
             x_dst = x_src.with_name(f"{x_src.stem}_transformed{x_src.suffix or '.xld'}")
-        if x_dst.resolve() == x_src.resolve():
-            raise ValueError(
-                f"Refusing to overwrite input .xld file {x_src}; choose a different --xld-out path."
-            )
         spks_in = read_xld(x_src)
+
+    # Check ALL planned outputs against ALL inputs and against each other
+    in_paths: List[Tuple[str, Path]] = [("input model", src)]
+    if x_src is not None:
+        in_paths.append(("input .xld file", x_src))
+    out_paths: List[Tuple[str, Path]] = [("DXF output", dxf_out)]
+    if want_dwg:
+        out_paths.append(("DWG output", out_p))
+    if x_dst is not None:
+        out_paths.append((".xld output", x_dst))
+
+    for out_lbl, op in out_paths:
+        for in_lbl, ip in in_paths:
+            if _paths_same(op, ip):
+                raise ValueError(
+                    f"Refusing to overwrite {in_lbl} {ip} with {out_lbl} {op}; choose a different output path."
+                )
+    for i in range(len(out_paths)):
+        for j in range(i + 1, len(out_paths)):
+            lbl_a, pa = out_paths[i]
+            lbl_b, pb = out_paths[j]
+            if _paths_same(pa, pb):
+                raise ValueError(
+                    f"{lbl_a} and {lbl_b} cannot write to the same path ({pa})."
+                )
 
     tmp_ctx = None
     staged_tmps: List[Path] = []
@@ -499,7 +526,7 @@ def transform_model(
             staged_tmps.append(dwg_tmp)
             try:
                 convert_dxf_to_dwg(dxf_tmp, dwg_tmp)
-            except ODANotFoundError as exc:
+            except (ODANotFoundError, RuntimeError, ValueError) as exc:
                 if require_dwg:
                     raise
                 print(f"[transform_model] WARNING: {exc}", file=sys.stderr)

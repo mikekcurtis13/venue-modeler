@@ -251,14 +251,17 @@ def load_config(
     oda_url: Optional[str] = None
     oda_token: Optional[str] = None
     sources: List[Path] = []
+    has_units_or_targets = False
 
     global_path = get_global_config_path()
     if global_path.is_file():
         g_data = _read_config_file(global_path)
         if "units" in g_data:
             units = g_data["units"]
+            has_units_or_targets = True
         if "default_targets" in g_data:
             default_targets = g_data["default_targets"]
+            has_units_or_targets = True
         if "oda_converter_url" in g_data:
             oda_url = g_data["oda_converter_url"]
         if "oda_converter_token" in g_data:
@@ -276,8 +279,10 @@ def load_config(
             p_data = _read_config_file(proj_path)
             if "units" in p_data:
                 units = p_data["units"]
+                has_units_or_targets = True
             if "default_targets" in p_data:
                 default_targets = p_data["default_targets"]
+                has_units_or_targets = True
             if "oda_converter_url" in p_data:
                 print(
                     f"[setup_config] WARNING: ignoring oda_converter_url in project-local config {proj_path}; "
@@ -292,7 +297,7 @@ def load_config(
         "default_targets": default_targets,
         "oda_converter_url": oda_url,
         "oda_converter_token_set": bool(oda_token),
-        "configured": bool(sources),
+        "configured": has_units_or_targets,
         "sources": [str(p) for p in sources],
         "global_path": str(global_path),
         "project_path": str(proj_path) if proj_path is not None else None,
@@ -362,13 +367,14 @@ def save_config(
         elif "default_targets" in existing:
             payload["default_targets"] = existing["default_targets"]
     else:
-        payload["units"] = normalize_units(units) if units is not None else existing.get("units", DEFAULT_UNITS)
+        if units is not None:
+            payload["units"] = normalize_units(units)
+        elif "units" in existing:
+            payload["units"] = existing["units"]
         if default_targets is not None:
             payload["default_targets"] = normalize_targets(default_targets)
         elif "default_targets" in existing:
             payload["default_targets"] = existing["default_targets"]
-        else:
-            payload["default_targets"] = list(DEFAULT_TARGETS)
 
     if not clear_oda:
         prev_oda_url = existing.get("oda_converter_url")

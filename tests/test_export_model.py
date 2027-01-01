@@ -542,3 +542,38 @@ def test_export_warns_on_ease_reexport_and_notes_missing_audience(tmp_path: Path
     err2 = capsys.readouterr().err
     assert "no AUDIENCE* layers found" in err2
 
+
+def test_export_dwg_flag_dynamic_import_note_and_remote_failure(tmp_path: Path, monkeypatch, capsys):
+    """--dwg implies ease5, rejects incompatible explicit targets, updates import notes, and keeps DXF on ODA error."""
+    import export_model as em
+
+    m = RoomModel(units="ft")
+    o = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(o, z=0.0)
+    m.ceiling(o, z=12.0)
+    m.walls_around(o, z_bottom=0.0, z_top=12.0)
+    src = tmp_path / "room.dxf"
+    m.save_dxf(src)
+
+    # Incompatible explicit target with --dwg exits 1
+    assert export_main([str(src), "--targets", "fulcrum", "--dwg", "--out-dir", str(tmp_path / "bad")]) == 1
+    assert "requires the 'ease5' target" in capsys.readouterr().err
+
+    # Dynamic import note reflects overridden units & rotation
+    _, jbl_spec = export_for_target(
+        src, "jbl", out_dir=tmp_path / "jbl_m", units="m", rotate_z_deg=0.0
+    )
+    assert "meters" in jbl_spec.import_note
+    assert "0 deg Z" in jbl_spec.import_note
+    assert "180 deg Z" not in jbl_spec.import_note
+
+    # --dwg without --targets picks ease5; remote ODA RuntimeError keeps DXF and exits 1
+    monkeypatch.setattr(em, "convert_dxf_to_dwg", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("remote 503")))
+    out_dwg = tmp_path / "dwg_fail"
+    assert export_main([str(src), "--dwg", "--out-dir", str(out_dwg)]) == 1
+    assert (out_dwg / "room_ease5.dxf").is_file()
+    err = capsys.readouterr().err
+    assert "remote 503" in err
+    assert "DWG conversion failed" in err
+
+

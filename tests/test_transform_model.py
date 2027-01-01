@@ -245,6 +245,25 @@ def test_transform_cli_error_handling(tmp_path: Path):
     assert transform_main([str(src), str(src)]) == 1
     assert transform_main([str(src), str(src.with_suffix(".dwg"))]) == 1
 
+    # Cross-output collision: --xld-out colliding with model input or model output is rejected
+    xld_in = tmp_path / "spk.xld"
+    xld_in.write_text('"LengthUnit","Meter"\n"Label","M1"\n"Speaker","Box-10"\n"Position",0,0,5\n', encoding="utf-8")
+    assert transform_main([str(src), str(out), "--xld", str(xld_in), "--xld-out", str(src)]) == 1
+    assert transform_main([str(src), str(out), "--xld", str(xld_in), "--xld-out", str(out)]) == 1
+
+
+def test_transform_remote_oda_failure_preserves_dxf(tmp_path: Path, monkeypatch):
+    """When DWG conversion fails with RuntimeError and require_dwg=False, transformed DXF is still saved."""
+    import transform_model as tm
+
+    src = build_example(tmp_path)
+    out_dwg = tmp_path / "shifted.dwg"
+    monkeypatch.setattr(tm, "convert_dxf_to_dwg", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("remote boom")))
+    res = transform_model(src, out_dwg, translate=(1.0, 2.0, 0.0))
+    assert res["dwg_path"] is None
+    assert Path(res["dxf_path"]).is_file()
+
+
 
 def test_transform_3dface_bit3_large_coords_r2018_presets_and_mixed_entities(tmp_path: Path):
     """Cover 3DFACE bit-3 closing edge, large-coord quad preservation, R2010->R2018, presets, and mixed rejection."""

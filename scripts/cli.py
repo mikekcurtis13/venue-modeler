@@ -71,7 +71,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     module_name, _ = _COMMANDS[cmd]
     fn = _load_subcommand_main(module_name)
-    return int(fn(args[1:]))
+    try:
+        return int(fn(args[1:]))
+    except Exception as exc:
+        handled: Tuple[type, ...] = (OSError, ValueError, RuntimeError)
+        try:
+            import ezdxf
+
+            handled = handled + (ezdxf.DXFError,)
+        except ImportError:
+            pass
+        if isinstance(exc, handled):
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == "__main__":

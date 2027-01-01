@@ -19,13 +19,16 @@ Copy and paste this into **Claude Code, Antigravity, Cursor, or Codex**:
 
 > Install the EASE 5 room modeling skill from https://github.com/mikekcurtis13/venue-modeler and install its Python requirements.
 
-Or install via the cross-agent CLI:
+Or install via the cross-agent CLI, then install the Python package:
 
 ```bash
 npx skills add mikekcurtis13/venue-modeler
+cd ~/.agents/skills/venue-modeler   # or wherever your agent placed the skill
+python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip && pip install -e ".[pdf]"
 ```
 
-> **Want `.dwg` files in addition to `.dxf`?** Download and install the free **[ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)** (Windows, macOS, Linux). Once installed, the toolkit auto-detects it and outputs R2018 `.dwg` automatically. Without ODA, everything still runs and exports clean R2018 `.dxf` files.
+> **Want `.dwg` files in addition to `.dxf`?** Download and install the free **[ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)** (Windows, macOS, Linux). Once installed, the toolkit auto-detects it for `.dxf ↔ .dwg` conversion when saving `.dwg` (`m.save("room.dwg")`) or running `venue-modeler export ... --targets ease5 --dwg`. Without ODA, everything still runs and exports clean R2018 `.dxf` files.
 
 ## Why?
 
@@ -53,6 +56,7 @@ git clone https://github.com/mikekcurtis13/venue-modeler.git ~/.claude/skills/ve
 cd ~/.claude/skills/venue-modeler
 python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
 pip install -e ".[pdf]"     # Omit [pdf] if you don't need PyMuPDF / pdf_tools.py
 ```
 
@@ -64,7 +68,7 @@ pip install -e ".[pdf]"     # Omit [pdf] if you don't need PyMuPDF / pdf_tools.p
 export ODA_FILE_CONVERTER="/path/to/ODAFileConverter"
 ```
 
-If desktop ODA pops up GUI windows during background runs on macOS, you can deploy the ready-to-use [`deploy/oda-railway/`](deploy/oda-railway/) container on **your own private** Docker or Railway instance and save the endpoint once with `venue-modeler setup --oda-url <url> --oda-token <token>` (or via `ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN` env vars) — see [`references/self-host-oda.md`](references/self-host-oda.md). By default, zero network requests are ever made.
+If desktop ODA pops up GUI windows during background runs on macOS, you can deploy the ready-to-use [`deploy/oda-railway/`](deploy/oda-railway/) container on **your own private** Docker or Railway instance and save the endpoint once with `venue-modeler setup --oda-url <url> --oda-token-prompt` (or via `ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN` env vars) — see [`references/self-host-oda.md`](references/self-host-oda.md). By default, zero network requests are ever made.
 
 ---
 

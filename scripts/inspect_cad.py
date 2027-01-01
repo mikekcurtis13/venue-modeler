@@ -229,8 +229,12 @@ def cmd_walls(path: Path, layers: Optional[str], explode_blocks: bool, units: Op
 def _format_dimension_text(ent, scale_ft: float) -> str:
     raw = (ent.dxf.text or "").strip()
     try:
-        meas_ft = ent.get_measurement() * scale_ft
-        meas_str = f"{meas_ft:.2f} ft"
+        dimtype = int(ent.dxf.get("dimtype", 0)) & 0x0F
+        meas = float(ent.get_measurement())
+        if dimtype in (2, 5):
+            meas_str = f"{meas:.1f}°"
+        else:
+            meas_str = f"{meas * scale_ft:.2f} ft"
     except Exception:
         meas_str = ""
     if not raw or raw == "<>":
@@ -314,14 +318,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     path = Path(args.file)
-    if args.cmd == "survey":
-        return cmd_survey(path, args.explode_blocks, args.units)
-    if args.cmd == "plot":
-        return cmd_plot(path, Path(args.output), args.layers, args.explode_blocks, args.units)
-    if args.cmd == "walls":
-        return cmd_walls(path, args.layers, args.explode_blocks, args.units)
-    if args.cmd == "text":
-        return cmd_text(path, args.pattern, args.explode_blocks, args.units)
+    try:
+        if args.cmd == "survey":
+            return cmd_survey(path, args.explode_blocks, args.units)
+        if args.cmd == "plot":
+            return cmd_plot(path, Path(args.output), args.layers, args.explode_blocks, args.units)
+        if args.cmd == "walls":
+            return cmd_walls(path, args.layers, args.explode_blocks, args.units)
+        if args.cmd == "text":
+            return cmd_text(path, args.pattern, args.explode_blocks, args.units)
+    except (OSError, ValueError, RuntimeError, ezdxf.DXFError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     return 1
 
 

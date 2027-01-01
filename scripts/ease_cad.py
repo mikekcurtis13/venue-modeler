@@ -1704,11 +1704,11 @@ class RoomModel:
         try:
             convert_dxf_to_dwg(dxf_path, dwg_path)
             return dxf_path, dwg_path
-        except ODANotFoundError as exc:
+        except (ODANotFoundError, RuntimeError, ValueError) as exc:
             if require_dwg:
                 raise
-            print(f"[ease_cad] WARNING: {exc}")
-            print(f"[ease_cad] Saved DXF only: {dxf_path}")
+            print(f"[ease_cad] WARNING: {exc}", file=sys.stderr)
+            print(f"[ease_cad] Saved DXF only: {dxf_path}", file=sys.stderr)
             return dxf_path, None
 
 

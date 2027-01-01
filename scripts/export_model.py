@@ -46,7 +46,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -302,6 +302,92 @@ for _canon, _spec in TARGETS.items():
     _ALIAS_MAP[_canon] = _canon
     for _al in _spec.aliases:
         _ALIAS_MAP[_al] = _canon
+
+
+def _format_rot_z(deg: float) -> str:
+    if abs(deg) < 1e-6:
+        return "0 deg Z"
+    if abs(deg - round(deg)) < 1e-6:
+        val = int(round(deg))
+        return f"+{val} deg Z" if (val > 0 and val != 180) else f"{val} deg Z"
+    return f"{deg:+.2f} deg Z" if deg > 0 else f"{deg:.2f} deg Z"
+
+
+def _format_import_note(
+    spec: TargetSpec,
+    *,
+    eff_units: str,
+    eff_rot: float,
+    use_polyface: bool,
+) -> str:
+    unit_label = UNIT_LONG_NAME.get(eff_units, eff_units)
+    rot_label = _format_rot_z(eff_rot)
+    if spec.canonical == "ease5":
+        return (
+            f"AFMG EASE 5 (and Danley in EASE 5): import R2018 .dxf/.dwg directly in {unit_label} "
+            f"({rot_label}). Preserves canonical T-junction welded polyfaces; assign materials per layer."
+        )
+    if spec.canonical == "fulcrum":
+        ent = "triangulated POLYLINE polyface" if use_polyface else "dxf-3dface"
+        return (
+            f"Fulcrum One (preset -> {ent}, {unit_label}, {rot_label}). Leave 'Import polylines as "
+            "faces' OFF, select matching units on import, and enable Mapping on AUDIENCE layers."
+        )
+    if spec.canonical == "jbl":
+        ent = "triangulated POLYLINE polyface" if use_polyface else "dxf-3dface"
+        return (
+            f"JBL Venue Synthesis (preset -> {ent}, {unit_label}, {rot_label}): "
+            "match project units on import; clean quads with hidden internal diagonals."
+        )
+    if spec.canonical == "mapp3d":
+        ent = "triangulated POLYLINE polyface" if use_polyface else "dxf-3dface"
+        return (
+            f"Meyer Sound MAPP 3D (preset -> {ent}, {unit_label}, {rot_label}; drawing reference ONLY). "
+            "Select matching Distance Unit on import, verify with Distance Tape Measure, and "
+            "add prediction planes/ear offset inside MAPP 3D."
+        )
+    if spec.canonical == "coda":
+        ent = "triangulated POLYLINE polyface" if use_polyface else "dxf-3dface"
+        return (
+            f"CODA Audio System Optimiser (preset -> {ent} + obj + dae, {unit_label}, {rot_label} — "
+            "verify venue import support, units, and axis orientation in your version)."
+        )
+    if spec.canonical == "dxf-polyface":
+        return (
+            f"Optional R2018 triangulated POLYLINE polyface DXF ({unit_label}, {rot_label}; avoids "
+            "4-vertex polyface records, which Fulcrum One drops). Use dxf-3dface for Fulcrum One, "
+            "JBL Venue Synthesis, and Meyer Sound MAPP 3D."
+        )
+    if spec.canonical == "dxf-3dface":
+        ent = "triangulated POLYLINE polyface DXF" if use_polyface else "quad-preserving R2013 3DFACE DXF"
+        return (
+            f"{ent} ({unit_label}, {rot_label}; zero blocks or text). Live-verified in Fulcrum One, "
+            "JBL Venue Synthesis, and Meyer Sound MAPP 3D; also compatible with SketchUp Pro, CODA, "
+            "Soundvision DXF, and Adamson Blueprint AV."
+        )
+    if spec.canonical == "obj":
+        return (
+            f"Quad-preserving Z-up Wavefront .obj + .mtl ({unit_label}, {rot_label}, grouped by layer). "
+            "Select matching units on import (SketchUp Pro plugin bridge to d&b ArrayCalc .dbacv, "
+            "Danley Direct, Soundvision SU4SV; CODA; general 3D CAD)."
+        )
+    if spec.canonical == "dae":
+        return (
+            f"Quad-preserving COLLADA 1.4.1 .dae (Z-up, {unit_label}, {rot_label}, embedded unit factor "
+            "& layer materials). Compatible with SketchUp Free & Pro, CODA System Optimiser, EV Preview, Fohhn Designer."
+        )
+    if spec.canonical == "universal":
+        ent = "triangulated POLYLINE polyface DXF" if use_polyface else "R2013 3DFACE DXF"
+        return (
+            f"Universal / SketchUp bundle ({ent} + Z-up OBJ/MTL + COLLADA DAE; {unit_label}, {rot_label}). "
+            "Bridge SketchUp to d&b ArrayCalc Exchange (.dbacv), Danley Direct, Soundvision (SU4SV), or Adamson Blueprint AV."
+        )
+    if spec.canonical == "underlay":
+        return (
+            f"Manual-entry CSV + Markdown worksheet + calibrated zero-margin top-view PNG ({unit_label}, {rot_label}; "
+            "AFMG EASE Focus 3 Audience Zones/Areas; also doubles as a scaled 2D basemap for RCF RDShape)."
+        )
+    return spec.import_note
 
 
 def resolve_target(name: str) -> TargetSpec:
@@ -1708,18 +1794,22 @@ def export_for_target(
                 audience_offset_in=aud_off_in,
             )
         )
-        return written, spec
+        eff_spec = replace(
+            spec,
+            import_note=_format_import_note(spec, eff_units=eff_units, eff_rot=eff_rot, use_polyface=False),
+        )
+        return written, eff_spec
 
     file_stem = f"{stem}_{spec.canonical}"
+    use_polyface = spec.dxf_entity == "polyface"
+    if polyface:
+        use_polyface = True
+    if force_3dface:
+        use_polyface = False
 
     if "dxf" in spec.formats:
         dxf_out = dest_dir / f"{file_stem}.dxf"
         _guard_not_source(dxf_out, src)
-        use_polyface = spec.dxf_entity == "polyface"
-        if polyface:
-            use_polyface = True
-        if force_3dface:
-            use_polyface = False
 
         if use_polyface:
             _write_dxf_polyface(
@@ -1751,7 +1841,7 @@ def export_for_target(
             try:
                 convert_dxf_to_dwg(dxf_out, dwg_out)
                 written.append(dwg_out)
-            except ODANotFoundError as exc:
+            except (ODANotFoundError, RuntimeError, ValueError) as exc:
                 print(f"[export_model] WARNING: {exc}", file=sys.stderr)
 
     if "obj" in spec.formats:
@@ -1780,7 +1870,11 @@ def export_for_target(
         )
         written.append(dae_out)
 
-    return written, spec
+    eff_spec = replace(
+        spec,
+        import_note=_format_import_note(spec, eff_units=eff_units, eff_rot=eff_rot, use_polyface=use_polyface),
+    )
+    return written, eff_spec
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1814,15 +1908,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.targets is None:
         cfg = load_config(start_dir=src.parent)
-        raw_targets = list(cfg["default_targets"]) if cfg["configured"] else ["universal"]
+        if cfg["configured"]:
+            raw_targets = list(cfg["default_targets"])
+            if args.dwg and not any(resolve_target(t).canonical == "ease5" for t in raw_targets):
+                raw_targets.append("ease5")
+        else:
+            raw_targets = ["ease5"] if args.dwg else ["universal"]
     else:
         raw_targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     if not raw_targets:
         parser.error("No export targets specified.")
 
     try:
+        resolved_specs = [resolve_target(t) for t in raw_targets]
+        if args.dwg and not any(s.canonical == "ease5" for s in resolved_specs):
+            print(
+                "ERROR: --dwg requires the 'ease5' target (e.g. --targets ease5 --dwg).",
+                file=sys.stderr,
+            )
+            return 1
+
         # Extract (and convert DWG via ODA if needed) ONCE across all requested targets.
         extracted = extract_model_faces(src, strict=True)
+        dwg_written = False
         for t in raw_targets:
             files, spec = export_for_target(
                 src,
@@ -1838,11 +1946,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 try_dwg=args.dwg,
                 extracted=extracted,
             )
+            if spec.canonical == "ease5" and any(fp.suffix.lower() == ".dwg" for fp in files):
+                dwg_written = True
             print(f"[{spec.canonical}] ({spec.status}) wrote:")
             for fp in files:
                 print(f"  - {fp}")
             print(f"  Import note: {spec.import_note}")
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        if args.dwg and not dwg_written:
+            print(
+                "ERROR: --dwg was requested, but DWG conversion failed (DXF outputs were preserved).",
+                file=sys.stderr,
+            )
+            return 1
+    except (OSError, ValueError, RuntimeError, ezdxf.DXFError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

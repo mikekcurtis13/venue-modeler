@@ -376,3 +376,31 @@ def test_floor_aim_uses_model_floor_elevation_not_world_zero(tmp_path: Path):
     pit_rows = analyze_speakers([sp_main], model_path=pit_dxf)
     assert pit_rows[0]["floor_aim_xy_ft"] == f"(0.0, {-15.0 / math.tan(math.radians(15.0)):.1f})"
 
+
+def test_xld_double_spaced_db_1m_missing_position_and_overwrite_guard(tmp_path: Path, capsys):
+    """Normalize whitespace in 'dB  1m', reject missing Position, and guard CSV/XLD overwrites."""
+    # Double-spaced "dB  1m" must parse all 21 bands, never silently zero to 0.0
+    gains_str = ",".join(["-12"] * 21)
+    xld_p = tmp_path / "double_space.xld"
+    xld_p.write_text(
+        f'"LengthUnit","Meter"\n"Label","M1"\n"Speaker","Box-10"\n"Position",0,0,5\n"dB  1m",{gains_str}\n',
+        encoding="utf-8",
+    )
+    spks = read_xld(xld_p)
+    assert len(spks) == 1
+    assert spks[0].gains_db == [-12.0] * 21
+
+    # Missing Position record raises ValueError instead of defaulting to (0, 0, 0)
+    no_pos = tmp_path / "no_pos.xld"
+    no_pos.write_text('"LengthUnit","Meter"\n"Label","M1"\n"Speaker","Box-10"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required Position"):
+        read_xld(no_pos)
+
+    # Overwrite guards
+    from xld import main as xld_main
+    assert xld_main(["read", str(xld_p), "--csv", str(xld_p)]) == 1
+    assert "Refusing to overwrite" in capsys.readouterr().err
+    assert xld_main(["write", str(xld_p), str(xld_p)]) == 1
+    assert "Refusing to overwrite" in capsys.readouterr().err
+
+

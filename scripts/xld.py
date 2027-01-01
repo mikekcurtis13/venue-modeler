@@ -274,7 +274,9 @@ def read_xld(path: Union[str, Path]) -> List[Speaker]:
                 trimmed.pop()
             return trimmed
 
-        pos_vals = _trim_trailing_empty(block.get("position", ["0", "0", "0"]))
+        if "position" not in block:
+            raise ValueError(f"Speaker '{label or '?'}': missing required Position record.")
+        pos_vals = _trim_trailing_empty(block["position"])
         if len(pos_vals) < 3 or any(v == "" for v in pos_vals[:3]):
             raise ValueError(f"Speaker '{label or '?'}': Position requires 3 coordinates, got {pos_vals!r}.")
         x_m = float(pos_vals[0]) * unit_scale_m
@@ -337,7 +339,7 @@ def read_xld(path: Union[str, Path]) -> List[Speaker]:
             raise ValueError(f"{path}:{line_no}: malformed XLD record: {exc}") from exc
         if not row:
             continue
-        key = row[0].strip().lower()
+        key = " ".join(row[0].strip().lower().split())
         vals = [c.strip() for c in row[1:]]
 
         if key == "lengthunit" and vals:
@@ -700,14 +702,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd != "calibrate":
         _print_calibration_reminder()
 
+    def _paths_same(a: Path, b: Path) -> bool:
+        import os
+
+        try:
+            if a.exists() and b.exists():
+                return os.path.samefile(a, b)
+        except OSError:
+            pass
+        try:
+            return a.resolve() == b.resolve()
+        except OSError:
+            return a == b
+
     try:
         if args.cmd == "write":
+            if _paths_same(Path(args.output), Path(args.csv)):
+                raise ValueError(f"Refusing to overwrite input CSV '{args.csv}' with XLD output '{args.output}'.")
             speakers = read_speakers_csv(args.csv)
             out = write_xld(speakers, args.output)
             print(f"Wrote {len(speakers)} loudspeaker(s) -> {out}")
             return 0
 
         if args.cmd == "read":
+            if args.csv:
+                out_csv_check = Path(args.csv)
+                if _paths_same(out_csv_check, Path(args.xld)):
+                    raise ValueError(f"Refusing to overwrite input .xld '{args.xld}' with CSV output '{args.csv}'.")
+                if args.model and _paths_same(out_csv_check, Path(args.model)):
+                    raise ValueError(f"Refusing to overwrite input model '{args.model}' with CSV output '{args.csv}'.")
             speakers = read_xld(args.xld)
             rows = analyze_speakers(speakers, model_path=args.model)
             csv_cols = [
@@ -747,9 +770,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Wrote 6 calibration loudspeakers -> {out}")
             print("Import via EASE 5: FILE > PROJECT > ADD and confirm each box aims/rolls as labelled.")
             return 0
-    except (ValueError, FileNotFoundError, OSError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+    except Exception as exc:
+        try:
+            import ezdxf as _ezdxf
+
+            dxf_err_types = (_ezdxf.DXFError,)
+        except ImportError:
+            dxf_err_types = ()
+        if isinstance(exc, (ValueError, FileNotFoundError, OSError, RuntimeError) + dxf_err_types):
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        raise
 
     return 1
 

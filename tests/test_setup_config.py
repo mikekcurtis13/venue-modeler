@@ -204,6 +204,7 @@ def test_oda_config_permissions_masking_project_guard_and_clear(
     assert out["oda_converter_url"] == "https://oda.example.test"
     assert out["oda_converter_token_set"] is True
     assert out["oda_converter_token"] == "***"
+    assert out["configured"] is False  # ODA-only config must not skip first-run units/targets setup
     assert "super-secret-oda-tok" not in json.dumps(out)
 
     import os

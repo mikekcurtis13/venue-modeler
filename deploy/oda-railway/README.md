@@ -10,7 +10,7 @@ Silent, private Linux HTTP service wrapping the official **ODA File Converter** 
 1. Create a Railway project & service:
    ```bash
    railway init --name headless-oda-converter --workspace <workspace-id-or-name> --json
-   railway add --service headless-oda --project <project-id> --environment production --json
+   railway add --service headless-oda --json
    ```
 2. Set required environment variables (service fails closed with HTTP `503` if `ODA_CONVERTER_TOKEN` is unset while `REQUIRE_TOKEN=1`):
    ```bash
@@ -18,7 +18,7 @@ Silent, private Linux HTTP service wrapping the official **ODA File Converter** 
    railway variable set "ODA_CONVERTER_TOKEN=$TOKEN" "QT_QPA_PLATFORM=offscreen" "REQUIRE_TOKEN=1" \
      --project <project-id> --environment production --service headless-oda
    ```
-3. Generate a domain on port `8080`:
+3. Generate a public HTTPS domain on port `8080` protected by bearer-token auth (for strict internal-only traffic, use Railway private networking or a VPN/Tailscale instead of a public domain):
    ```bash
    railway domain --project <project-id> --environment production --service headless-oda --port 8080 --json
    ```
@@ -28,11 +28,11 @@ Silent, private Linux HTTP service wrapping the official **ODA File Converter** 
      --project <project-id> --environment production --service headless-oda \
      --ci -m "Deploy headless ODA File Converter"
    ```
-5. Connect your local CLI (stored in `~/.config/venue-modeler/config.json` with mode `0600`):
+5. Connect your local CLI (stored in `~/.config/venue-modeler/config.json` with mode `0600`; use `--oda-token-prompt` to avoid shell history, or `--oda-token-stdin` for scripts):
    ```bash
-   python scripts/setup_config.py \
+   venue-modeler setup \
      --oda-url "https://<your-domain>.up.railway.app" \
-     --oda-token "$TOKEN"
+     --oda-token-prompt
    ```
 
 For teams (for example, deploying a separate isolated instance inside a shared team workspace), repeat steps 1–5 in the team workspace with its own unique token and share the URL/token via your team password manager or env vars (`ODA_CONVERTER_URL` / `ODA_CONVERTER_TOKEN`).
@@ -40,8 +40,8 @@ For teams (for example, deploying a separate isolated instance inside a shared t
 ## Local Docker Alternative
 
 ```bash
-docker build -t headless-oda ./deploy/oda-railway
-docker run --rm -p 127.0.0.1:8080:8080 -e ODA_CONVERTER_TOKEN=devtoken headless-oda
+docker build --platform linux/amd64 -t headless-oda ./deploy/oda-railway
+docker run --platform linux/amd64 --rm -p 127.0.0.1:8080:8080 -e ODA_CONVERTER_TOKEN=devtoken headless-oda
 ```
 
 ## Notes

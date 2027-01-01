@@ -68,8 +68,14 @@ def _sanitize_layer(name: str) -> str:
     return cleaned.upper() or "WALLS"
 
 
-def convert_obj_to_dxf(obj_path: Path, out_dxf: Path, scale_to_in: float = 1.0) -> int:
-    """Convert a Wavefront .obj file to a DXF of 3DFACEs (handles concave faces & multi-word layers)."""
+def convert_obj_to_dxf(obj_path: Path, out_dxf: Path, scale_to_in: float = 1.0, up_axis: str = "z") -> int:
+    """Convert a Wavefront .obj file to a DXF of 3DFACEs (handles concave faces & multi-word layers).
+
+    ``up_axis='y'`` applies a right-handed +90° X rotation ``(x, y, z) -> (x, -z, y)``
+    so Y-up exports (e.g., Blender defaults) stand upright with Z-up and preserved winding.
+    """
+    if up_axis not in ("z", "y"):
+        raise ValueError(f"Unsupported up_axis '{up_axis}'. Use 'z' or 'y'.")
     verts: List[Tuple[float, float, float]] = []
     cur_layer = "WALLS"
 
@@ -85,13 +91,13 @@ def convert_obj_to_dxf(obj_path: Path, out_dxf: Path, scale_to_in: float = 1.0) 
         parts = line.split()
         tag = parts[0]
         if tag == "v" and len(parts) >= 4:
-            verts.append(
-                (
-                    float(parts[1]) * scale_to_in,
-                    float(parts[2]) * scale_to_in,
-                    float(parts[3]) * scale_to_in,
-                )
-            )
+            vx = float(parts[1]) * scale_to_in
+            vy = float(parts[2]) * scale_to_in
+            vz = float(parts[3]) * scale_to_in
+            if up_axis == "y":
+                verts.append((vx, -vz, vy))
+            else:
+                verts.append((vx, vy, vz))
         elif tag in ("g", "o", "usemtl") and len(parts) >= 2:
             cur_layer = _sanitize_layer(" ".join(parts[1:]))
             if cur_layer not in doc.layers:
@@ -365,12 +371,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="in",
         help="Units of .obj file (default: in)",
     )
+    parser.add_argument(
+        "--up-axis",
+        choices=["z", "y"],
+        default="z",
+        help="Up axis of input .obj file ('y' rotates Blender/Maya Y-up meshes to Z-up; default: z)",
+    )
     args = parser.parse_args(argv)
 
     src = Path(args.input)
     out = Path(args.output)
     if not src.is_file():
         print(f"ERROR: Input file not found: {src}", file=sys.stderr)
+        return 1
+    try:
+        same_path = (out.exists() and os.path.samefile(src, out)) or src.resolve() == out.resolve()
+    except OSError:
+        same_path = src == out
+    if same_path:
+        print(f"ERROR: Refusing to overwrite input file '{src}' with output '{out}'.", file=sys.stderr)
         return 1
     ext = src.suffix.lower()
     try:
@@ -388,7 +407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if __package__
                 else f"python {shlex.quote(str(Path(__file__).resolve().with_name('merge_coplanar.py')))} {q_out} clean_room.dwg"
             )
-            n = convert_obj_to_dxf(src, out, scale_to_in=scale)
+            n = convert_obj_to_dxf(src, out, scale_to_in=scale, up_axis=args.up_axis)
             print(f"Converted {n} triangles from {src.name} -> {out}")
             print(f"Next step: {next_cmd}")
             return 0

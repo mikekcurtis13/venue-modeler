@@ -272,7 +272,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     font-size: 13px;
   }
-  #gl-canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  #gl-canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
   #gl-canvas.dragging { cursor: grabbing; }
   #gl-canvas.measure { cursor: crosshair; }
 
@@ -999,18 +999,21 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function setPreset(name) {
+    resize();
+    const aspect = canvas.width / Math.max(canvas.height, 1);
+    const aspectScale = Math.max(0.35, Math.min(1.0, aspect));
     if (name === "iso") {
       cam.target = [cx0, cy0, cz0];
-      cam.yaw = -0.96; cam.pitch = 0.42; cam.dist = maxSpan * 1.45;
+      cam.yaw = -0.96; cam.pitch = 0.42; cam.dist = (maxSpan * 1.45) / aspectScale;
     } else if (name === "plan") {
       cam.target = [cx0, cy0, cz0];
-      cam.yaw = 0; cam.pitch = 1.553; cam.dist = maxSpan * 1.55;
+      cam.yaw = 0; cam.pitch = 1.553; cam.dist = (maxSpan * 1.55) / aspectScale;
     } else if (name === "front") {
       cam.target = [cx0, cy0, cz0];
-      cam.yaw = 0; cam.pitch = 0.0; cam.dist = Math.max(spanX, spanZ) * 1.6 + spanY * 0.5;
+      cam.yaw = 0; cam.pitch = 0.0; cam.dist = (Math.max(spanX, spanZ) * 1.6 + spanY * 0.5) / aspectScale;
     } else if (name === "side") {
       cam.target = [cx0, cy0, cz0];
-      cam.yaw = Math.PI * 0.5; cam.pitch = 0.0; cam.dist = Math.max(spanY, spanZ) * 1.5 + spanX * 0.5;
+      cam.yaw = Math.PI * 0.5; cam.pitch = 0.0; cam.dist = (Math.max(spanY, spanZ) * 1.5 + spanX * 0.5) / aspectScale;
     } else if (name === "stage") {
       const floorBase = DATA.qa.measured_dims_ft.floor_min || 0;
       const stageTop = floorBase + (DATA.qa.measured_dims_ft.stage_height || 0);
@@ -1075,22 +1078,67 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     return best;
   }
 
-  // Pointer interaction
+  // Unified Pointer Events (mouse + touch orbit, pinch-zoom, two-finger pan)
+  const activePointers = new Map();
   let dragging = false, panning = false, lastX = 0, lastY = 0, moved = false;
+  let pinchDist = 0, pinchMid = null;
   canvas.addEventListener("contextmenu", e => e.preventDefault());
-  canvas.addEventListener("mousedown", e => {
-    dragging = true;
-    panning = e.button === 2 || e.shiftKey;
-    moved = false;
-    lastX = e.clientX;
-    lastY = e.clientY;
-    canvas.classList.add("dragging");
+  canvas.addEventListener("pointerdown", e => {
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    activePointers.set(e.pointerId, {
+      x: e.clientX, y: e.clientY,
+      startX: e.clientX, startY: e.clientY,
+      button: e.button, shiftKey: e.shiftKey,
+      pointerType: e.pointerType,
+    });
+    if (activePointers.size === 1) {
+      dragging = true;
+      panning = e.button === 2 || e.shiftKey;
+      moved = false;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      pinchDist = 0;
+      pinchMid = null;
+      canvas.classList.add("dragging");
+    } else if (activePointers.size === 2) {
+      const pts = Array.from(activePointers.values());
+      pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      pinchMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+      moved = true;
+      dragging = true;
+    }
   });
-  window.addEventListener("mousemove", e => {
-    if (dragging) {
+  canvas.addEventListener("pointermove", e => {
+    const p = activePointers.get(e.pointerId);
+    if (p) {
+      p.x = e.clientX;
+      p.y = e.clientY;
+    }
+    if (activePointers.size >= 2) {
+      const pts = Array.from(activePointers.values());
+      const newDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const newMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+      if (pinchMid && pinchDist > 0) {
+        const dx = newMid.x - pinchMid.x;
+        const dy = newMid.y - pinchMid.y;
+        const cv = getCameraVectors();
+        const scale = cam.dist * 0.0014;
+        cam.target[0] += (-cv.r[0] * dx + cv.u[0] * dy) * scale;
+        cam.target[1] += (-cv.r[1] * dx + cv.u[1] * dy) * scale;
+        cam.target[2] += (-cv.r[2] * dx + cv.u[2] * dy) * scale;
+        cam.dist = Math.max(2.0, Math.min(maxSpan * 10, cam.dist * (pinchDist / Math.max(newDist, 1))));
+        draw();
+      }
+      pinchDist = newDist;
+      pinchMid = newMid;
+      moved = true;
+      return;
+    }
+    if (dragging && p) {
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
-      if (Math.hypot(dx, dy) > 2) moved = true;
+      const tapThresh = p.pointerType === "touch" ? 4 : 2;
+      if (Math.hypot(e.clientX - p.startX, e.clientY - p.startY) > tapThresh) moved = true;
       lastX = e.clientX;
       lastY = e.clientY;
       if (panning) {
@@ -1106,7 +1154,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       draw();
       return;
     }
-    if (measureMode) {
+    if (measureMode && activePointers.size === 0) {
       const snap = findSnapVertex(e.clientX, e.clientY);
       hoverSnap = snap ? snap.pt : null;
       if (snap) {
@@ -1118,8 +1166,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
   });
-  window.addEventListener("mouseup", e => {
-    if (dragging && !moved && measureMode && e.target === canvas) {
+  function handlePointerEnd(e) {
+    if (activePointers.size === 1 && dragging && !moved && measureMode && e.type === "pointerup") {
       const snap = findSnapVertex(e.clientX, e.clientY);
       if (snap) {
         if (measurePts.length >= 2) measurePts = [];
@@ -1128,15 +1176,30 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         draw();
       }
     }
-    dragging = false;
-    canvas.classList.remove("dragging");
-  });
+    activePointers.delete(e.pointerId);
+    try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (activePointers.size === 1) {
+      const rem = activePointers.values().next().value;
+      lastX = rem.x;
+      lastY = rem.y;
+      pinchDist = 0;
+      pinchMid = null;
+      moved = true;
+    } else if (activePointers.size === 0) {
+      dragging = false;
+      pinchDist = 0;
+      pinchMid = null;
+      canvas.classList.remove("dragging");
+    }
+  }
+  canvas.addEventListener("pointerup", handlePointerEnd);
+  canvas.addEventListener("pointercancel", handlePointerEnd);
   canvas.addEventListener("wheel", e => {
     e.preventDefault();
     cam.dist = Math.max(2.0, Math.min(maxSpan * 10, cam.dist * Math.exp(e.deltaY * 0.0012)));
     draw();
   }, { passive: false });
-  canvas.addEventListener("dblclick", () => setPreset("iso"));
+  canvas.addEventListener("dblclick", () => { if (!measureMode) setPreset("iso"); });
   window.addEventListener("resize", draw);
 
   // Controls
@@ -1428,10 +1491,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Serve a single self-contained venue-modeler HTML viewer on 127.0.0.1."
     )
     parser.add_argument(
-        "--serve",
-        required=True,
+        "html_file",
+        nargs="?",
+        default=None,
         metavar="VIEWER_HTML",
         help="Path to the generated <model>_viewer.html file to serve",
+    )
+    parser.add_argument(
+        "--serve",
+        required=False,
+        default=None,
+        metavar="VIEWER_HTML",
+        help="Path to the generated <model>_viewer.html file to serve (alternative to positional path)",
     )
     parser.add_argument(
         "--port",
@@ -1440,8 +1511,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Loopback port to bind on 127.0.0.1 (default: 0 = ephemeral free port)",
     )
     args = parser.parse_args(argv)
+    if args.serve and args.html_file and Path(args.serve).resolve() != Path(args.html_file).resolve():
+        parser.error("Provide either positional VIEWER_HTML or --serve VIEWER_HTML, not two different paths.")
+    target_html = args.serve or args.html_file
+    if not target_html:
+        parser.error("Provide a viewer HTML path (e.g. `venue-modeler view model_viewer.html` or `--serve model_viewer.html`).")
     try:
-        serve_viewer_html(args.serve, host="127.0.0.1", port=args.port)
+        serve_viewer_html(target_html, host="127.0.0.1", port=args.port)
     except (FileNotFoundError, ValueError, OSError) as exc:
         import sys
 

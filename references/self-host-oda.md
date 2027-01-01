@@ -17,12 +17,12 @@ This repository includes a ready-to-deploy, zero-binary container package at [`d
 
 ## Client Configuration
 
-Save your private endpoint and bearer token once in `~/.config/venue-modeler/config.json` (written with mode `0600`, masked in `--show` output):
+Save your private endpoint and bearer token once in `~/.config/venue-modeler/config.json` (written with mode `0600`, masked in `--show` output). Use `--oda-token-prompt` so the token never enters shell history (or `--oda-token-stdin` for scripted setup):
 
 ```bash
-python scripts/setup_config.py \
+venue-modeler setup \
   --oda-url "https://your-private-oda.up.railway.app" \
-  --oda-token "replace-with-a-long-random-secret"
+  --oda-token-prompt
 ```
 
 Or pass them as shell environment variables (env vars always override `config.json`):
@@ -53,20 +53,21 @@ When neither `ODA_CONVERTER_URL` nor `oda_converter_url` is set (the default), z
    - `ODA_CONVERTER_TOKEN`: a strong random token (`openssl rand -hex 32`) — the server fails closed (`HTTP 503`) on both `/health` and `/convert` if unset when `REQUIRE_TOKEN=1` (default)
    - `QT_QPA_PLATFORM`: `offscreen` (server automatically retries under `xvfb-run -a` inside one shared `CONVERT_TIMEOUT_S` deadline)
    - Optional limits: `ODA_MAX_CONCURRENT` (default `2`), `ODA_QUEUE_TIMEOUT_S` (default `10`), `ODA_READ_TIMEOUT_S` (default `30`), `MAX_BYTES` (default `100 MB`)
-3. Generate a private service domain (or keep it on a private Tailscale/VPN network) and configure your laptop:
+3. Generate a Railway HTTPS domain (publicly reachable, protected by `Authorization: Bearer <ODA_CONVERTER_TOKEN>`) — or skip generating a public domain and keep traffic strictly inside Railway private networking or a VPN/Tailscale — then configure your laptop:
    ```bash
-   python scripts/setup_config.py \
+   venue-modeler setup \
      --oda-url "https://your-private-oda.up.railway.app" \
-     --oda-token "replace-with-a-long-random-secret"
-   python scripts/setup_config.py --check-oda
+     --oda-token-prompt
+   venue-modeler setup --check-oda
    ```
 4. Backend selection: set `ODA_MODE=remote` (fail if no remote URL is configured instead of using local desktop ODA), `ODA_MODE=local` (always skip remote ODA), or `ODA_MODE=auto` (default: use remote ODA whenever configured, or local desktop ODA when no remote URL is configured). Setting `ODA_CONVERTER_URL=""` explicitly disables remote ODA even if a URL is saved in `config.json`.
 
 ## Running Locally in Docker Instead (Zero Cloud)
 
 ```bash
-docker build -t headless-oda ./deploy/oda-railway
-docker run --rm -p 127.0.0.1:8080:8080 -e ODA_CONVERTER_TOKEN=devtoken headless-oda
+docker build --platform linux/amd64 -t headless-oda ./deploy/oda-railway
+docker run -d --platform linux/amd64 --rm --name headless-oda \
+  -p 127.0.0.1:8080:8080 -e ODA_CONVERTER_TOKEN=devtoken headless-oda
 export ODA_CONVERTER_URL="http://127.0.0.1:8080"
 export ODA_CONVERTER_TOKEN="devtoken"
 ```
