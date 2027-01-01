@@ -279,11 +279,11 @@ def load_config(
             if "default_targets" in p_data:
                 default_targets = p_data["default_targets"]
             if "oda_converter_url" in p_data:
-                new_url = p_data["oda_converter_url"]
-                if oda_url is None or _url_origin(new_url) != _url_origin(oda_url):
-                    # Never attach global bearer credentials to a different project-local URL.
-                    oda_token = None
-                oda_url = new_url
+                print(
+                    f"[setup_config] WARNING: ignoring oda_converter_url in project-local config {proj_path}; "
+                    "remote ODA endpoints must be set in user-global config or ODA_CONVERTER_URL.",
+                    file=sys.stderr,
+                )
             sources.append(proj_path)
 
     result: Dict[str, Any] = {
@@ -337,6 +337,11 @@ def save_config(
         raise ValueError(
             "Refusing to save oda_converter_token into a project-local file that could be "
             "committed to git; store it in global config or ODA_CONVERTER_TOKEN instead."
+        )
+    if project and oda_url is not None:
+        raise ValueError(
+            "Refusing to save oda_converter_url into a project-local file; "
+            "store remote converter URLs in user-global config or ODA_CONVERTER_URL instead."
         )
 
     target = _resolve_target_path(project=project, path=path, start_dir=start_dir)
@@ -503,10 +508,6 @@ def check_oda_status(timeout_s: float = 5.0, start_dir: Optional[Union[str, Path
         merged = load_config(start_dir=start_dir, include_secrets=True)
         cfg_url = str(merged.get("oda_converter_url") or "").strip().rstrip("/")
         cfg_tok = str(merged.get("oda_converter_token") or "").strip()
-        if merged.get("project_path"):
-            proj_data = _read_config_file(Path(merged["project_path"]))
-            if proj_data.get("oda_converter_url"):
-                cfg_source = "project_config"
     except ValueError as exc:
         cfg_error = str(exc)
 

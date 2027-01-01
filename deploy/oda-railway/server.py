@@ -10,12 +10,14 @@ Endpoints:
 
 from __future__ import annotations
 
+import errno
 import glob
 import hmac
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -30,12 +32,15 @@ REQUIRE_TOKEN = os.environ.get("REQUIRE_TOKEN", "1").strip().lower() not in ("0"
 MAX_BYTES = int(os.environ.get("MAX_BYTES", str(100 * 1024 * 1024)))
 CONVERT_TIMEOUT_S = int(os.environ.get("CONVERT_TIMEOUT_S", "120"))
 MAX_CONCURRENT = max(1, int(os.environ.get("ODA_MAX_CONCURRENT", "2")))
+MAX_UPLOADS = max(MAX_CONCURRENT, int(os.environ.get("ODA_MAX_UPLOADS", str(MAX_CONCURRENT * 2))))
 QUEUE_TIMEOUT_S = max(0.0, float(os.environ.get("ODA_QUEUE_TIMEOUT_S", "10")))
 READ_TIMEOUT_S = max(1.0, float(os.environ.get("ODA_READ_TIMEOUT_S", "30")))
+UPLOAD_TIMEOUT_S = max(READ_TIMEOUT_S, float(os.environ.get("ODA_UPLOAD_TIMEOUT_S", "120")))
 STREAM_CHUNK_BYTES = 1024 * 1024
 ALLOWED_FORMATS = ("dxf", "dwg")
 ALLOWED_VERSIONS = ("ACAD2010", "ACAD2013", "ACAD2018")
 
+_UPLOAD_SEM = threading.BoundedSemaphore(MAX_UPLOADS)
 _CONVERT_SEM = threading.BoundedSemaphore(MAX_CONCURRENT)
 
 
@@ -224,60 +229,98 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-        with tempfile.TemporaryDirectory(prefix="oda_") as tmp:
-            in_dir = Path(tmp) / "in"
-            out_dir = Path(tmp) / "out"
-            in_dir.mkdir()
-            out_dir.mkdir()
-            in_file = in_dir / f"model.{src_fmt}"
-            out_file = out_dir / f"model.{dst_fmt}"
+        upload_sem = _UPLOAD_SEM
+        if not upload_sem.acquire(timeout=QUEUE_TIMEOUT_S):
+            self._send_text(429, "Server busy: too many concurrent uploads. Retry shortly.")
+            return
 
-            # Stream request body directly to disk BEFORE acquiring conversion semaphore
-            # so slow uploads do not tie up active ODA conversion slots.
-            remaining = length
-            try:
-                with in_file.open("wb") as fh:
+        upload_released = False
+        try:
+            with tempfile.TemporaryDirectory(prefix="oda_") as tmp:
+                in_dir = Path(tmp) / "in"
+                out_dir = Path(tmp) / "out"
+                in_dir.mkdir()
+                out_dir.mkdir()
+                in_file = in_dir / f"model.{src_fmt}"
+                out_file = out_dir / f"model.{dst_fmt}"
+
+                # Stream request body directly to disk BEFORE acquiring conversion semaphore
+                # so slow uploads do not tie up active ODA conversion slots.
+                remaining = length
+                upload_deadline = time.monotonic() + UPLOAD_TIMEOUT_S
+                try:
+                    fh = in_file.open("wb")
+                except OSError as exc:
+                    code = 507 if exc.errno == errno.ENOSPC else 500
+                    msg = "Insufficient storage for upload." if code == 507 else "Failed to stage upload."
+                    self._send_text(code, msg)
+                    return
+
+                with fh:
                     while remaining > 0:
-                        chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                        if time.monotonic() > upload_deadline:
+                            self._send_text(408, "Upload timed out.")
+                            return
+                        try:
+                            chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                        except (socket.timeout, TimeoutError):
+                            self._send_text(408, "Timed out reading request body.")
+                            return
+                        except OSError:
+                            self._send_text(400, "Connection error while reading request body.")
+                            return
                         if not chunk:
                             break
-                        fh.write(chunk)
+                        try:
+                            fh.write(chunk)
+                        except OSError as exc:
+                            code = 507 if exc.errno == errno.ENOSPC else 500
+                            msg = "Insufficient storage for upload." if code == 507 else "Failed to stage upload."
+                            self._send_text(code, msg)
+                            return
                         remaining -= len(chunk)
-            except OSError:
-                self._send_text(408, "Timed out reading request body.")
-                return
 
-            if remaining != 0:
-                self._send_text(400, "Incomplete request body.")
-                return
+                if remaining != 0:
+                    self._send_text(400, "Incomplete request body.")
+                    return
 
-            sem = _CONVERT_SEM
-            acquired = sem.acquire(timeout=QUEUE_TIMEOUT_S)
-            if not acquired:
-                self._send_text(429, "Server busy: too many concurrent conversions. Retry shortly.")
-                return
-            try:
+                upload_sem.release()
+                upload_released = True
+
+                sem = _CONVERT_SEM
+                acquired = sem.acquire(timeout=QUEUE_TIMEOUT_S)
+                if not acquired:
+                    self._send_text(429, "Server busy: too many concurrent conversions. Retry shortly.")
+                    return
                 try:
-                    res = _run_oda(oda_bin, in_dir, out_dir, src_fmt, dst_fmt, version)
-                except subprocess.TimeoutExpired:
-                    self._send_text(504, f"ODA conversion timed out after {CONVERT_TIMEOUT_S}s.")
-                    return
+                    try:
+                        res = _run_oda(oda_bin, in_dir, out_dir, src_fmt, dst_fmt, version)
+                    except subprocess.TimeoutExpired:
+                        self._send_text(504, f"ODA conversion timed out after {CONVERT_TIMEOUT_S}s.")
+                        return
 
-                if res.returncode != 0 or not out_file.is_file() or out_file.stat().st_size == 0:
-                    diag = (res.stderr or res.stdout or f"ODA exited {res.returncode} with no output").strip()
-                    print(f"[oda-server] conversion failed ({src_fmt}->{dst_fmt}): {diag}", flush=True)
-                    self._send_text(500, f"ODA conversion failed (exit {res.returncode}).")
-                    return
+                    if res.returncode != 0 or not out_file.is_file() or out_file.stat().st_size == 0:
+                        diag = (res.stderr or res.stdout or f"ODA exited {res.returncode} with no output").strip()
+                        print(f"[oda-server] conversion failed ({src_fmt}->{dst_fmt}): {diag}", flush=True)
+                        self._send_text(500, f"ODA conversion failed (exit {res.returncode}).")
+                        return
 
-                out_size = out_file.stat().st_size
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(out_size))
-                self.end_headers()
-                with out_file.open("rb") as fh:
-                    shutil.copyfileobj(fh, self.wfile, length=STREAM_CHUNK_BYTES)
-            finally:
-                sem.release()
+                    out_size = out_file.stat().st_size
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(out_size))
+                    self.end_headers()
+                    with out_file.open("rb") as fh:
+                        shutil.copyfileobj(fh, self.wfile, length=STREAM_CHUNK_BYTES)
+                finally:
+                    sem.release()
+        except OSError as exc:
+            code = 507 if exc.errno == errno.ENOSPC else 500
+            msg = "Insufficient storage for upload." if code == 507 else "Failed to stage upload."
+            self._send_text(code, msg)
+        finally:
+            if not upload_released:
+                upload_sem.release()
 
     def log_message(self, format: str, *args) -> None:
         # Log method, path, status without printing Authorization headers or secrets.
