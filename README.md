@@ -3,7 +3,26 @@
 [![CI](https://github.com/mikekcurtis13/venue-modeler/actions/workflows/ci.yml/badge.svg)](https://github.com/mikekcurtis13/venue-modeler/actions/workflows/ci.yml)
 [![Live 3D Viewer Demo](https://img.shields.io/badge/Live_3D_Viewer-Open_Interactive_Demo-2563EB?logo=webgl&logoColor=white)](https://mikekcurtis13.github.io/venue-modeler/)
 
-An open-source **Agent Skill** and Python toolkit for turning architectural drawings, PDFs, scans, site photos, SketchUp models, civil drawings, USGS lidar, or EASE Focus projects into clean canonical 3D room models (`.dwg` / `.dxf`) for **AFMG EASE 5** — with an offline **interactive 3D HTML viewer**, self-checking control dimensions, multi-target export (**Fulcrum One, MAPP 3D, JBL Venue Synthesis, CODA Audio, Universal / SketchUp, EASE Focus 3**), and bidirectional **`.xld`** loudspeaker tooling.
+Turn architectural drawings, PDFs, USGS lidar, SketchUp models, and more into clean 3D room models optimized for **AFMG EASE 5** with multi-platform export, an offline interactive 3D viewer, and bidirectional `.xld` loudspeaker tooling.
+
+### Supported Input Files
+
+- **AutoCAD / Revit / Civil CAD (`.dxf`, `.dwg`):** 2D plans, sections, elevations, and 3D triangle-soup meshes (`inspect_cad.py`, `merge_coplanar.py`; `.dwg` via ODA File Converter).
+- **Architectural PDFs (`.pdf`):** Vector drawing sets and scanned/raster sheets with scale calibration, cropped renders, vector extraction, and text/elevation callouts (`pdf_tools.py`).
+- **SketchUp & 3D Meshes (`.skp`, `.obj`):** Direct `.skp` import when SketchUp / SketchUp C API SDK is installed (single layer), or layer-preserving `.obj` / `.dxf` exports everywhere (`skp_to_dxf.py` + `merge_coplanar.py`).
+- **Loudspeaker Files (`.xld`, `.csv`):** AFMG `.xld` speaker coordinates and aiming from EASE 5, EASE Focus 3, or d&b ArrayCalc (`xld.py`).
+- **No-Drawing & Field Sources *(agent-guided workflows)*:** Site photos, laser-disto / OK-Sound On-Axis shots, Google Maps/Earth + Esri World Imagery aerials, and USGS 3DEP Lidar (EPQS & `.laz` point clouds — see [`references/sources.md`](references/sources.md)).
+
+### Supported Output Targets
+
+- **AFMG EASE 5 (`ease5`):** Canonical R2018 `.dxf` / `.dwg` (`POLYLINE` polyfaces, inches, inward normals, watertight T-junctions) — *verified*.
+- **Fulcrum One (`fulcrum`):** Quad-preserving R2013 `3DFACE` `.dxf` (`ft`, `+90° Z`) — *verified*.
+- **JBL Venue Synthesis (`jbl`):** Quad-preserving R2013 `3DFACE` `.dxf` (`ft`, `180° Z`) — *verified*.
+- **Meyer Sound MAPP 3D (`mapp3d`):** Quad-preserving R2013 `3DFACE` `.dxf` drawing reference (`ft`, `+90° Z`) — *verified*.
+- **Universal / SketchUp Bridge (`universal`, `dxf-3dface`, `obj`, `dae`):** Quad-preserving `3DFACE` `.dxf`, Z-up `.obj` + `.mtl`, and COLLADA 1.4.1 `.dae` (bridge via SketchUp to d&b ArrayCalc `.dbacv`, Danley Direct, Soundvision SU4SV, EV Preview, Fohhn, Adamson Blueprint AV).
+- **CODA Audio System Optimiser (`coda`):** `dxf-3dface` + `.obj`/`.mtl` + `.dae` (`m`) — *provisional*.
+- **EASE Focus 3 & RCF RDShape (`underlay` / `ease-focus-3`):** Exports both a manual-entry `.csv` (and `.md`) audience-zone worksheet (exact zone shapes, coordinates, dimensions, slopes, and orientation) **and** a calibrated zero-margin `.png` top-view underlay (which also doubles as a scaled 2D basemap for RCF RDShape, since neither accepts 3D CAD room imports).
+- **Interactive 3D Review & Loudspeakers:** Self-contained offline WebGL HTML viewer (`_viewer.html`), 4-view QA PNG (`_preview.png`), and AFMG `.xld` loudspeaker files.
 
 ## Live Interactive 3D Viewer Demo
 
@@ -114,7 +133,7 @@ Explicit `--units` / `--targets` flags always override saved defaults, and canon
 | [`scripts/skp_to_dxf.py`](scripts/skp_to_dxf.py) | Converts SketchUp `.skp` (via SketchUp C API) or exported `.obj` meshes into raw DXF for `merge_coplanar.py`. |
 | [`scripts/xld.py`](scripts/xld.py) | Writes `.xld` from CSV (feet), reads `.xld` into a speaker schedule with room containment & audience-hit checks, and writes a 6-box aiming calibration `.xld` (Hor, Ver, Rot). |
 
-See [`SKILL.md`](SKILL.md) for the complete 8-step modeling workflow and [`references/sources.md`](references/sources.md) for source-specific ingestion guides (DWG, PDF, scans, photos, SketchUp, civil/stadiums, USGS lidar + Esri aerial, and EASE Focus `.fc3`).
+See [`SKILL.md`](SKILL.md) for the complete 8-step modeling workflow and [`references/sources.md`](references/sources.md) for source-specific ingestion guides (DWG, PDF, scans, photos, SketchUp, civil/stadiums, USGS lidar + Esri aerial, and EASE Focus / ArrayCalc `.xld`).
 
 ---
 
