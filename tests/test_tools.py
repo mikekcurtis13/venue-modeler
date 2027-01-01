@@ -165,6 +165,7 @@ def test_skill_template_project_level_install_and_missing_hint(tmp_path: Path):
     res_ok = _run_template_without_editable(build_script, work_dir)
     assert res_ok.returncode == 0, f"Template failed in project install:\n{res_ok.stderr}\n{res_ok.stdout}"
     assert (work_dir / "EASE_Model" / "Venue_R1.dxf").is_file()
+    assert "m.save_dxf(" in template and 'm.save("EASE_Model/Venue_R1.dwg")' not in template
 
     # Case 2: Isolated directory with no skill anywhere above it -> clean error, no traceback
     isolated = tmp_path / "nowhere"
@@ -201,6 +202,23 @@ def test_toolkit_cli_validation_and_edge_cases(tmp_path: Path, capsys):
     out_survey = capsys.readouterr().out
     assert "X [0.00, 10.00]" in out_survey
 
+    # Bulged closed LWPOLYLINE with mirrored OCS extrusion=(0,0,-1) must flatten cleanly without AttributeError
+    bdoc = ezdxf.new("R2018")
+    bdoc.header["$INSUNITS"] = 2  # feet
+    bdoc.modelspace().add_lwpolyline(
+        [(0, 0, 0, 0, 1.0), (10, 0, 0, 0, 0.0), (10, 10, 0, 0, 0.0)],
+        close=True,
+        dxfattribs={"layer": "A-WALL", "extrusion": (0, 0, -1)},
+    )
+    bulged_dxf = tmp_path / "bulged.dxf"
+    bdoc.saveas(str(bulged_dxf))
+    assert inspect_main(["survey", str(bulged_dxf)]) == 0
+    b_survey = capsys.readouterr().out
+    assert "X [-10.00, 0.00]" in b_survey
+    assert "Y [-5.00, 10.00]" in b_survey
+    assert inspect_main(["walls", str(bulged_dxf)]) == 0
+    capsys.readouterr()
+
     assert inspect_main(["text", str(dxf_in), "--units", "ft", "--pattern", "CLG"]) == 0
     out_text = capsys.readouterr().out
     assert "(-10.00, 5.00)" in out_text
@@ -215,11 +233,15 @@ def test_toolkit_cli_validation_and_edge_cases(tmp_path: Path, capsys):
         _parse_layer_map("Wall=")
     assert _parse_layer_map("Wall=WALLS,Roof=CEILING") == {"Wall": "WALLS", "Roof": "CEILING"}
 
-    # 3. skp_to_dxf: clean error on missing file and cm/mm --obj-units support
+    # 3. skp_to_dxf: clean error on missing file, cm/mm --obj-units support, and quoted follow-up command
     assert skp_main([str(tmp_path / "nope.obj"), str(tmp_path / "out.dxf")]) == 1
     obj_cm = tmp_path / "tri.obj"
     obj_cm.write_text("v 0 0 0\nv 100 0 0\nv 0 100 0\nf 1 2 3\n", encoding="utf-8")
-    assert skp_main([str(obj_cm), str(tmp_path / "tri.dxf"), "--obj-units", "cm"]) == 0
+    out_spaced = tmp_path / "Raw Venue.dxf"
+    assert skp_main([str(obj_cm), str(out_spaced), "--obj-units", "cm"]) == 0
+    skp_out = capsys.readouterr().out
+    assert f"'{out_spaced}'" in skp_out or f'"{out_spaced}"' in skp_out
+    assert "merge_coplanar.py" in skp_out or "venue-modeler merge" in skp_out
 
     # 4. check_model CLI: --no-preview --html writes HTML-only, and --expect-file alias override works
     m = RoomModel(units="ft")

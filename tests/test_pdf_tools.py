@@ -208,3 +208,20 @@ def test_raster_index_contact_sheet_dual_calibrate_and_crop_norm(tmp_path: Path,
     out_png = tmp_path / "norm_crop.png"
     assert cmd_render(pdf_path, 1, out_png, 0.125, 100, 10.0, crop_norm_str="0.5,0.0,1.0,0.5") == 0
     assert out_png.is_file()
+
+
+def test_render_caps_oversized_page_strictly_at_6000_px(tmp_path: Path, capsys):
+    """A 240-inch-wide PDF must be capped strictly <= 6000 px (not floored at 36 DPI)."""
+    pymupdf = pytest.importorskip("pymupdf")
+    pdf_path = tmp_path / "huge.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=240 * 72, height=36 * 72)
+    page.draw_line(pymupdf.Point(0, 0), pymupdf.Point(1000, 1000), color=(0, 0, 0), width=2)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_png = tmp_path / "huge_out.png"
+    assert cmd_render(pdf_path, 1, out_png, scale_in_per_ft=0.125, dpi=100, grid_step_ft=20.0) == 0
+    err = capsys.readouterr().err
+    assert "Capping full-page render DPI 100 -> 25" in err
+    assert out_png.is_file()
