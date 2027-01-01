@@ -1817,6 +1817,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "passed": report.passed,
             "path": report.path,
             "units_code": report.units_code,
+            "units_ok": report.units_ok,
             "face_count": report.face_count,
             "structural_face_count": report.structural_face_count,
             "audience_face_count": report.audience_face_count,

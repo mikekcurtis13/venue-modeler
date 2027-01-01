@@ -572,17 +572,34 @@ def analyze_speakers(
     """Produce a schedule (in feet) with floor aim landing, containment, and occluded audience hit."""
     structural_faces = []
     audience_faces = []
+    floor_z_ft = 0.0
     if model_path is not None:
         faces = _load_room_faces(model_path)
         structural_faces = [f for f in faces if not f.is_audience]
         audience_faces = [f for f in faces if f.is_audience]
+        if structural_faces:
+            exact_floor = [f for f in structural_faces if f.layer.upper() == "FLOOR"]
+            prefix_floor = [f for f in structural_faces if f.layer.upper().startswith("FLOOR ")]
+            ref_faces = exact_floor or prefix_floor or structural_faces
+            horiz_faces = [f for f in ref_faces if abs(float(f.normal[2])) > 0.7]
+            if horiz_faces:
+                def _xy_area(face) -> float:
+                    arr = np.asarray(face.vertices, dtype=float)
+                    return sum(
+                        0.5 * abs(float(np.cross(arr[i1] - arr[i0], arr[i2] - arr[i0])[2]))
+                        for i0, i1, i2 in face.triangles
+                    )
+                main_floor = max(horiz_faces, key=_xy_area)
+                floor_z_ft = min(float(v[2]) for v in main_floor.vertices) / 12.0
+            else:
+                floor_z_ft = min(float(v[2]) for f in ref_faces for v in f.vertices) / 12.0
 
     rows: List[Dict[str, str]] = []
     for sp in speakers:
         d = np.array(angles_to_direction(sp.ver_deg, sp.hor_deg), dtype=float)
         if d[2] < -1e-6:
-            if sp.z_ft > 0:
-                t_floor = -sp.z_ft / d[2]
+            if sp.z_ft > floor_z_ft:
+                t_floor = (floor_z_ft - sp.z_ft) / d[2]
                 fx = sp.x_ft + t_floor * d[0]
                 fy = sp.y_ft + t_floor * d[1]
                 floor_hit = f"({fx:.1f}, {fy:.1f})"

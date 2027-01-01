@@ -339,3 +339,40 @@ def test_xld_roundtrip_phase_watts_and_input_validation(tmp_path: Path):
     with pytest.raises(ValueError, match="Position"):
         read_xld(blank_pos_xld)
 
+
+def test_floor_aim_uses_model_floor_elevation_not_world_zero(tmp_path: Path):
+    """When --model is shifted to Z=+400 ft, floor_aim_xy_ft must intersect Z=400 ft, not Z=0."""
+    import math
+    from ease_cad import RoomModel
+    from transform_model import transform_model
+
+    m = RoomModel(units="ft")
+    o = [(-20, -80), (20, -80), (20, 20), (-20, 20)]
+    m.floor(o, z=0.0, layer="FLOOR")
+    m.ceiling(o, z=25.0, layer="CEILING")
+    m.walls_around(o, z_bottom=0.0, z_top=25.0, layer="WALLS")
+    base_dxf = tmp_path / "base.dxf"
+    m.save_dxf(base_dxf)
+
+    high_dxf = tmp_path / "high.dxf"
+    transform_model(base_dxf, high_dxf, translate=(100.0, -200.0, 400.0))
+
+    sp_above = Speaker("MAIN", "Box-10", 100.0 * 0.3048, -200.0 * 0.3048, 415.0 * 0.3048, ver_deg=-15.0, hor_deg=0.0)
+    sp_below = Speaker("PIT", "Box-10", 100.0 * 0.3048, -200.0 * 0.3048, 399.0 * 0.3048, ver_deg=-15.0, hor_deg=0.0)
+    rows = analyze_speakers([sp_above, sp_below], model_path=high_dxf)
+
+    expected_y = -200.0 - 15.0 / math.tan(math.radians(15.0))
+    assert rows[0]["floor_aim_xy_ft"] == f"(100.0, {expected_y:.1f})"
+    assert rows[0]["inside_room"] == "YES"
+    assert rows[1]["floor_aim_xy_ft"] == "below_floor"
+
+    # A deeper FLOOR PIT must not pull floor_z_ft down below the dominant main FLOOR
+    m_pit = RoomModel(units="ft")
+    m_pit.floor(o, z=0.0, layer="FLOOR")
+    m_pit.floor([(-5, 0), (5, 0), (5, 10), (-5, 10)], z=-10.0, layer="FLOOR PIT")
+    pit_dxf = tmp_path / "with_pit.dxf"
+    m_pit.save_dxf(pit_dxf)
+    sp_main = Speaker("MAIN", "Box-10", 0.0, 0.0, 15.0 * 0.3048, ver_deg=-15.0, hor_deg=0.0)
+    pit_rows = analyze_speakers([sp_main], model_path=pit_dxf)
+    assert pit_rows[0]["floor_aim_xy_ft"] == f"(0.0, {-15.0 / math.tan(math.radians(15.0)):.1f})"
+
