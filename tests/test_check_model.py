@@ -403,15 +403,25 @@ def test_expect_dimensions_sanity_receipt_and_errors(tmp_path: Path, capsys):
 
     # Conflicting aliases, unknown keys, negative tol, NaN -> exit code 2
     for bad_args in (
-        ["--expect", "height=20,ceiling_max=20"],
         ["--expect", "stage_height=3,stage_top=3"],
         ["--expect", "bogus_dim=10"],
         ["--expect", "width=nan"],
         ["--expect-tol", "-0.5"],
+        ["--no-preview", "--html", ""],
     ):
         with pytest.raises(SystemExit) as exc:
             check_model_main([str(p), *bad_args, "--no-preview"])
         assert exc.value.code == 2
+
+    # height and ceiling_max can be checked simultaneously when floor is elevated
+    m_elev = RoomModel(units="ft")
+    m_elev.floor(outline, z=5.0)
+    m_elev.ceiling(outline, z=29.0)
+    m_elev.walls_around(outline, z_bottom=5.0, z_top=29.0)
+    p_elev = tmp_path / "elevated.dxf"
+    m_elev.save_dxf(p_elev)
+    assert check_model_main([str(p_elev), "--expect", "height=24,ceiling_max=29", "--no-preview"]) == 0
+    capsys.readouterr()
 
     # Missing STAGE layer requested via --expect fails cleanly
     m_nostage = RoomModel(units="ft")
@@ -717,3 +727,35 @@ def test_single_file_viewer_server_isolates_html_only(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_translated_room_preserves_volume_and_orientation(tmp_path: Path):
+    """Large translations must not distort volume or cause false outward-normal errors."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_example_room", ROOT / "examples" / "build_example_room.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    build_example = mod.build_example
+    from transform_model import transform_model
+
+    src = build_example(tmp_path)
+    base = check_model(src)
+    assert base.passed and not base.inverted_shell
+
+    for shift in ((0.0, 0.0, 400.0), (1000.0, -500.0, 400.0)):
+        out = tmp_path / f"shifted_{int(shift[0])}_{int(shift[2])}.dxf"
+        transform_model(src, out, translate=shift)
+        rep = check_model(out)
+        assert rep.passed, f"Failed for shift {shift}: {rep.errors}"
+        assert not rep.inverted_shell
+        assert rep.volume_ft3 is not None and base.volume_ft3 is not None
+        assert abs(rep.volume_ft3 - base.volume_ft3) < 1.0
+
+    # Flipping normals on the translated room must still be caught as inverted
+    flipped = tmp_path / "flipped_high.dxf"
+    transform_model(src, flipped, translate=(0.0, 0.0, 400.0), flip_normals=True)
+    rep_flip = check_model(flipped)
+    assert not rep_flip.passed
+    assert rep_flip.inverted_shell
