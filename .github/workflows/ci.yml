@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -92,13 +95,31 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Install editable package and run pytest
+      - name: Install editable package, run pytest, and smoke-test isolated wheel
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[pdf,dev]"
-          python -c "import importlib.util, venue_modeler; from venue_modeler import RoomModel; assert importlib.util.find_spec('check_model') is None, 'top-level site-packages pollution detected'"
-          venue-modeler --version
-          venue-modeler --help
-          venue-modeler setup --show --json
           python -m pytest -v
+          python examples/build_example_room.py
+          SAMPLE="$(pwd)/examples/output/example_gabled_room.dxf"
+          TMP_VENV="$(mktemp -d)"
+          TMP_CWD="$(mktemp -d)"
+          python -m venv "$TMP_VENV"
+          "$TMP_VENV/bin/pip" install --upgrade pip
+          "$TMP_VENV/bin/pip" install ".[pdf]"
+          "$TMP_VENV/bin/python" -c "import importlib.util, venue_modeler; from venue_modeler import RoomModel; assert importlib.util.find_spec('check_model') is None, 'top-level site-packages pollution detected'"
+          "$TMP_VENV/bin/python" -c "import importlib; [importlib.import_module(f'venue_modeler.{m}') for m in ('ease_cad', 'check_model', 'export_model', 'merge_coplanar', 'transform_model', 'inspect_cad', 'pdf_tools', 'setup_config', 'skp_to_dxf', 'viewer_html', 'xld', 'cli')]"
+          (
+            cd "$TMP_CWD"
+            "$TMP_VENV/bin/venue-modeler" --version
+            "$TMP_VENV/bin/venue-modeler" --help
+            "$TMP_VENV/bin/venue-modeler" setup --show --json
+            "$TMP_VENV/bin/venue-modeler" check --no-preview "$SAMPLE"
+            "$TMP_VENV/bin/venue-modeler" export "$SAMPLE" --targets fulcrum,ease-focus-3 --out-dir "$TMP_CWD/exp"
+            "$TMP_VENV/bin/venue-modeler" transform "$SAMPLE" "$TMP_CWD/shifted.dxf" --translate 1,2,3
+            "$TMP_VENV/bin/venue-modeler" inspect survey "$SAMPLE"
+            "$TMP_VENV/bin/venue-modeler" xld calibrate "$TMP_CWD/cal.xld" --speaker "TestBox-12"
+            "$TMP_VENV/bin/venue-modeler" xld read "$TMP_CWD/cal.xld"
+          )
+          rm -rf "$TMP_CWD" "$TMP_VENV"
         shell: bash
