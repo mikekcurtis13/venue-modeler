@@ -766,10 +766,10 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _validate_converted_cad_payload(body: bytes, target_ext: str, base_url: str) -> None:
     ext = target_ext.lstrip(".").lower()
     if ext == "dwg":
-        if len(body) < 6 or not body[:4] == b"AC10":
+        if len(body) < 6 or not re.match(rb"^AC10\d\d", body[:6]):
             raise RuntimeError(
                 f"Remote ODA converter at {_sanitize_oda_url(base_url)} returned invalid DWG payload "
-                "(missing AC10 header signature)."
+                "(missing AC10xx header signature)."
             )
     elif ext == "dxf":
         head = body[:4096].decode("latin-1", errors="ignore")
@@ -797,24 +797,13 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         raise
 
 
-def _find_project_config_for_oda(start_dir: Optional[Path] = None) -> Optional[Path]:
-    """Walk upward from start_dir for the nearest `.venue-modeler.json`."""
-    base = start_dir if start_dir is not None else Path.cwd()
-    try:
-        resolved = base.resolve()
-    except OSError:
-        resolved = base
-    if resolved.is_file():
-        resolved = resolved.parent
-    for directory in (resolved, *resolved.parents):
-        candidate = directory / ".venue-modeler.json"
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def _read_oda_config_fallback(start_dir: Optional[Path] = None) -> Tuple[str, str]:
-    """Read optional remote ODA URL/token from global config.json + optional .venue-modeler.json (stdlib-only)."""
+    """Read optional remote ODA URL/token from user-global config.json only (stdlib-only).
+
+    Project-local `.venue-modeler.json` files are intentionally ignored here so a
+    repository or client folder cannot redirect CAD uploads or attach env tokens.
+    """
+    _ = start_dir  # retained for call-site compatibility
     explicit = (
         os.environ.get("VENUE_MODELER_CONFIG", "").strip()
         or os.environ.get("ACOUSTIC_VENUE_CONFIG", "").strip()
@@ -840,19 +829,6 @@ def _read_oda_config_fallback(start_dir: Optional[Path] = None) -> Tuple[str, st
                 global_tok = str(data.get("oda_converter_token") or "").strip()
         except Exception as exc:
             print(f"[ease_cad] WARNING: failed to parse config file {cfg_path}: {exc}", file=sys.stderr)
-
-    proj_path = _find_project_config_for_oda(start_dir)
-    if proj_path is not None:
-        try:
-            pdata = json.loads(proj_path.read_text(encoding="utf-8"))
-            if isinstance(pdata, dict) and pdata.get("oda_converter_url"):
-                proj_url = str(pdata["oda_converter_url"]).strip().rstrip("/")
-                # Never pair global bearer token with a project URL pointing to a different origin
-                if global_url and _oda_url_origin(proj_url) == _oda_url_origin(global_url):
-                    return (proj_url, global_tok)
-                return (proj_url, "")
-        except Exception as exc:
-            print(f"[ease_cad] WARNING: failed to parse project config {proj_path}: {exc}", file=sys.stderr)
 
     return (global_url, global_tok)
 
@@ -933,7 +909,34 @@ def _convert_via_remote_oda(
     try:
         with opener.open(req, timeout=timeout_s) as resp:
             status = getattr(resp, "status", 200)
-            body = resp.read(max_response_bytes + 1)
+            raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
+            expected_len: Optional[int] = None
+            if raw_cl is not None and raw_cl.strip() != "":
+                try:
+                    expected_len = int(raw_cl.strip())
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"Remote ODA converter at {safe_host} returned invalid Content-Length header {raw_cl!r}."
+                    ) from exc
+                if expected_len < 0:
+                    raise RuntimeError(
+                        f"Remote ODA converter at {safe_host} returned negative Content-Length ({expected_len})."
+                    )
+                if expected_len > max_response_bytes:
+                    raise RuntimeError(
+                        f"Remote ODA converter response from {safe_host} exceeded maximum allowed size "
+                        f"({max_response_bytes} bytes)."
+                    )
+            chunks: List[bytes] = []
+            total = 0
+            limit = max_response_bytes + 1
+            while total < limit:
+                chunk = resp.read(min(1024 * 1024, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            body = b"".join(chunks)
     except urllib.error.HTTPError as exc:
         detail = exc.read(65536).decode("utf-8", errors="replace").strip()
         raise RuntimeError(
@@ -950,6 +953,10 @@ def _convert_via_remote_oda(
         raise RuntimeError(f"Remote ODA converter returned unexpected HTTP {status} at {safe_host}.")
     if not body:
         raise RuntimeError(f"Remote ODA converter returned empty response from {safe_host}.")
+    if expected_len is not None and len(body) != expected_len:
+        raise RuntimeError(
+            f"Remote ODA converter returned truncated response ({len(body)} of {expected_len} bytes) from {safe_host}."
+        )
     _validate_converted_cad_payload(body, target_ext, base_url)
     elapsed = time.monotonic() - t0
     print(

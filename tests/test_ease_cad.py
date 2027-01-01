@@ -379,3 +379,49 @@ def test_welded_triangle_t_junction_ensure_planar_false_and_dotted_save(tmp_path
     assert ef is not None
     assert len(ef.triangles) == 1
 
+
+def test_remote_oda_rejects_truncated_response_and_preserves_existing_dwg(tmp_path: Path, monkeypatch):
+    """Truncated Content-Length response must raise and never overwrite an existing DWG."""
+    import socket
+    import threading
+    import pytest
+    from ease_cad import convert_dxf_to_dwg
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _serve_once():
+        conn, _ = srv.accept()
+        try:
+            conn.recv(4096)
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/octet-stream\r\n"
+                b"Content-Length: 400\r\n"
+                b"Connection: close\r\n\r\n"
+                b"AC1032"
+            )
+            conn.sendall(resp)
+        finally:
+            conn.close()
+            srv.close()
+
+    t = threading.Thread(target=_serve_once, daemon=True)
+    t.start()
+
+    src = tmp_path / "in.dxf"
+    src.write_bytes(b"RAW_DXF")
+    existing_dwg = tmp_path / "out.dwg"
+    sentinel = b"AC1032_EXISTING_VALID_DWG"
+    existing_dwg.write_bytes(sentinel)
+
+    monkeypatch.setenv("ODA_CONVERTER_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.delenv("ODA_CONVERTER_TOKEN", raising=False)
+    monkeypatch.setenv("ODA_MODE", "remote")
+
+    with pytest.raises(RuntimeError, match="truncated"):
+        convert_dxf_to_dwg(src, existing_dwg)
+    assert existing_dwg.read_bytes() == sentinel
+
