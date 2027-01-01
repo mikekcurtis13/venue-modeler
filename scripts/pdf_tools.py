@@ -340,9 +340,15 @@ def cmd_index(
                 summary = " | ".join(words)[:140]
             else:
                 n_imgs = len(page.get_images(full=False))
+                n_drawings = len(page.get_drawings())
                 if n_imgs > 0:
-                    raster_count += 1
-                    summary = f"[raster: {n_imgs} img, 0 text]"
+                    if n_drawings > 0:
+                        summary = f"[raster: {n_imgs} img, {n_drawings} paths, 0 text]"
+                    else:
+                        raster_count += 1
+                        summary = f"[raster: {n_imgs} img, 0 text]"
+                elif n_drawings > 0:
+                    summary = f"[vector: {n_drawings} paths, 0 text, 0 img]"
                 else:
                     summary = "[empty: 0 text, 0 img]"
             print(f"Page {i:3d} ({w_in:4.1f}x{h_in:4.1f} in): {summary}")

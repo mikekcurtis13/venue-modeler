@@ -225,3 +225,33 @@ def test_render_caps_oversized_page_strictly_at_6000_px(tmp_path: Path, capsys):
     err = capsys.readouterr().err
     assert "Capping full-page render DPI 100 -> 25" in err
     assert out_png.is_file()
+
+
+def test_index_distinguishes_pure_vector_from_empty_pages(tmp_path: Path, capsys):
+    """Pure-vector CAD-plotted pages with 0 text and 0 images must be tagged [vector: ...], not [empty]."""
+    pymupdf = pytest.importorskip("pymupdf")
+    pdf_path = tmp_path / "vec_and_blank.pdf"
+    doc = pymupdf.open()
+    p_vec = doc.new_page(width=600, height=400)
+    p_vec.draw_line(pymupdf.Point(10, 10), pymupdf.Point(200, 10), color=(0, 0, 0), width=1)
+    p_vec.draw_rect(pymupdf.Rect(50, 50, 150, 150), color=(0, 0, 0), width=1)
+    p_mix = doc.new_page(width=600, height=400)
+    arr = np.full((20, 20, 3), 200, dtype=np.uint8)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, 20, 20, arr.tobytes(), False)
+    p_mix.insert_image(pymupdf.Rect(10, 10, 100, 100), pixmap=pix)
+    p_mix.draw_line(pymupdf.Point(10, 200), pymupdf.Point(200, 200), color=(0, 0, 0), width=1)
+    doc.new_page(width=600, height=400)  # truly blank page 3
+    doc.save(str(pdf_path))
+    doc.close()
+
+    assert cmd_index(pdf_path, None) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    p1 = next(ln for ln in lines if ln.startswith("Page   1 "))
+    p2 = next(ln for ln in lines if ln.startswith("Page   2 "))
+    p3 = next(ln for ln in lines if ln.startswith("Page   3 "))
+    assert "[vector:" in p1 and "paths, 0 text, 0 img]" in p1
+    assert "[empty:" not in p1
+    assert "[raster: 1 img," in p2 and "paths, 0 text]" in p2
+    assert "image-only raster scans" not in out
+    assert "[empty: 0 text, 0 img]" in p3

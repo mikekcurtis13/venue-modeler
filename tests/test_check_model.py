@@ -329,9 +329,19 @@ def test_cli_json_with_diff_and_missing_baseline_exits_2(tmp_path: Path, capsys)
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is True
+    assert payload["units_ok"] is True
     assert "defects" in payload
     assert payload["diff"]["status_transition"] == "PASS -> PASS"
     assert payload["diff"]["volume_delta_ft3"] == 0.0
+
+    # Invalid $INSUNITS must emit units_ok=False in JSON output
+    bad_units = ezdxf.readfile(str(p2))
+    bad_units.header["$INSUNITS"] = 6
+    p_bad_u = tmp_path / "bad_u_json.dxf"
+    bad_units.saveas(str(p_bad_u))
+    assert check_model_main([str(p_bad_u), "--json"]) == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["units_ok"] is False
 
     # Missing baseline triggers parser.error -> SystemExit(2)
     with pytest.raises(SystemExit) as exc:
