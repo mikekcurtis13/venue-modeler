@@ -869,6 +869,15 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function resize() {
+    const tb = document.getElementById('topbar');
+    if (tb) {
+      const panelTop = Math.ceil(tb.getBoundingClientRect().bottom) + 8;
+      const maxH = 'calc(100% - ' + (panelTop + 64) + 'px)';
+      const sb = document.getElementById('sidebar');
+      const qp = document.getElementById('qa-panel');
+      if (sb) { sb.style.top = panelTop + 'px'; sb.style.maxHeight = maxH; }
+      if (qp) { qp.style.top = panelTop + 'px'; qp.style.maxHeight = maxH; }
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.floor(window.innerWidth * dpr);
     const h = Math.floor(window.innerHeight * dpr);

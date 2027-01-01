@@ -272,7 +272,17 @@ def _write_contact_sheets(
         for pno in chunk:
             page = doc[pno - 1]
             clip = _norm_rect_to_clip(page.rect, norm_rect)
-            pix = page.get_pixmap(dpi=tile_dpi, clip=clip, colorspace=pymupdf.csRGB, alpha=False)
+            max_tile_px = 2000
+            eff_tile_dpi = int(tile_dpi)
+            tile_max_pt = max(float(clip.width), float(clip.height))
+            if tile_max_pt > 0 and (tile_max_pt / 72.0) * eff_tile_dpi > max_tile_px:
+                capped_tile = math.floor(max_tile_px * 72.0 / tile_max_pt)
+                if capped_tile < 1:
+                    raise SystemExit(
+                        f"Page {pno} crop ({tile_max_pt / 72.0:.1f} in) is too large to fit within {max_tile_px} px."
+                    )
+                eff_tile_dpi = capped_tile
+            pix = page.get_pixmap(dpi=eff_tile_dpi, clip=clip, colorspace=pymupdf.csRGB, alpha=False)
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             draw = ImageDraw.Draw(img)
             label = f"p{pno}"
@@ -410,22 +420,28 @@ def cmd_render(
         elif crop_norm is not None:
             clip = _norm_rect_to_clip(page_rect, crop_norm)
 
-        # Memory guard: pre-cap DPI for both full-page and cropped renders exceeding 6000 px.
+        # Memory guard: strictly cap DPI for both full-page and cropped renders at 6000 px.
         max_plot_px = 6000
-        eff_dpi = float(dpi)
+        render_dpi = max(1, int(round(float(dpi))))
         target_rect = clip if clip is not None else page_rect
-        est_long_px = max(float(target_rect.width), float(target_rect.height)) / 72.0 * eff_dpi
-        if est_long_px > max_plot_px:
-            eff_dpi = max(36.0, eff_dpi * (max_plot_px / est_long_px))
+        max_pt = max(float(target_rect.width), float(target_rect.height))
+        est_long_px = (max_pt / 72.0) * render_dpi
+        if max_pt > 0 and est_long_px > max_plot_px:
+            capped_dpi = math.floor(max_plot_px * 72.0 / max_pt)
+            if capped_dpi < 1:
+                raise SystemExit(
+                    f"Target region ({max_pt / 72.0:.1f} in) exceeds {max_plot_px} px even at 1 DPI."
+                )
             kind = "cropped" if clip is not None else "full-page"
             print(
-                f"NOTE: Capping {kind} render DPI {dpi} -> {eff_dpi:.1f} to stay within {max_plot_px} px.",
+                f"NOTE: Capping {kind} render DPI {render_dpi} -> {capped_dpi} to stay within {max_plot_px} px.",
                 file=sys.stderr,
             )
+            render_dpi = capped_dpi
 
-        pix = page.get_pixmap(dpi=int(round(eff_dpi)), clip=clip, colorspace=pymupdf.csRGB, alpha=False)
+        pix = page.get_pixmap(dpi=render_dpi, clip=clip, colorspace=pymupdf.csRGB, alpha=False)
         img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
-        x0_ft, x1_ft, y0_ft, y1_ft = _pixmap_extent_ft(page_rect, pix, int(round(eff_dpi)), scale_in_per_ft)
+        x0_ft, x1_ft, y0_ft, y1_ft = _pixmap_extent_ft(page_rect, pix, render_dpi, scale_in_per_ft)
 
         import matplotlib
 

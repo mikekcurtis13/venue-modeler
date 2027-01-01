@@ -106,8 +106,11 @@ def _extract_2d_segments(
             # Use WCS vertices (handles mirrored OCS extrusion=(0,0,-1)) and flatten bulges
             has_bulge = any(abs(p[4]) > 1e-9 for p in ent.get_points("xyseb"))
             if has_bulge:
-                ocs = ent.ocs()
-                pts = [ocs.to_wcs(p) for p in ent.flattening(sagitta)]
+                from ezdxf import path as ezpath
+
+                # make_path() applies OCS->WCS exactly once (handles mirrored extrusion=(0,0,-1))
+                # and closes the ring when ent.closed is True.
+                pts = list(ezpath.make_path(ent).flattening(sagitta))
                 pts_ft = [(p.x * scale_ft, p.y * scale_ft) for p in pts]
             else:
                 pts_ft = [(p.x * scale_ft, p.y * scale_ft) for p in ent.vertices_in_wcs()]

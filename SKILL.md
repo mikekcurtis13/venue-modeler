@@ -105,7 +105,9 @@ import sys
 
 try:
     from venue_modeler.ease_cad import RoomModel
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name not in ("venue_modeler", "venue_modeler.ease_cad"):
+        raise
     if importlib.util.find_spec("ease_cad") is None:
         here = Path(__file__).resolve().parent
         candidates = []
@@ -167,7 +169,7 @@ m.prism(stage_outline, z_bottom=0.0, z_top=3.0, layer="STAGE", skip_sides=[2])
 # Audience area at floor level (EASE adds ear height)
 m.audience([(-22, -56), (22, -56), (22, -4), (-22, -4)], z=0.0, layer="AUDIENCE")
 
-m.save("EASE_Model/Venue_R1.dwg")
+m.save_dxf("EASE_Model/Venue_R1.dxf")
 ```
 
 ### 6. Check Dimensions & Inspect Interactively (PNG + HTML Viewer)
